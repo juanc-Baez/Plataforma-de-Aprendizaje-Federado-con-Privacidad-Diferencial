@@ -1,0 +1,6 @@
+2026-06-15T12:19:31+00:00 nodo_DN="CN=node-1,O=ConsorcioDiagnosticoFederado,L=Cordoba,ST=Cordoba,C=AR" verify=SUCCESS proto=TLSv1.3
+2026-06-15T12:19:31+00:00 nodo_DN="CN=node-3,O=ConsorcioDiagnosticoFederado,L=Cordoba,ST=Cordoba,C=AR" verify=SUCCESS proto=TLSv1.3
+2026-06-15T12:19:31+00:00 nodo_DN="CN=node-2,O=ConsorcioDiagnosticoFederado,L=Cordoba,ST=Cordoba,C=AR" verify=SUCCESS proto=TLSv1.3
+2026-06-15T12:23:36+00:00 nodo_DN="CN=node-1,O=ConsorcioDiagnosticoFederado,L=Cordoba,ST=Cordoba,C=AR" verify=SUCCESS proto=TLSv1.3
+2026-06-15T12:23:36+00:00 nodo_DN="CN=node-3,O=ConsorcioDiagnosticoFederado,L=Cordoba,ST=Cordoba,C=AR" verify=SUCCESS proto=TLSv1.3
+2026-06-15T12:23:36+00:00 nodo_DN="CN=node-2,O=ConsorcioDiagnosticoFederado,L=Cordoba,ST=Cordoba,C=AR" verify=SUCCESS proto=TLSv1.3
