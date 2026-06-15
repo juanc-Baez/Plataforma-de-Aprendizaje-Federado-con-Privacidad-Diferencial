@@ -1,5 +1,6 @@
-# Datos y modelos (nunca al repo)
-data/
+# Datos y modelos (nunca al repo) — salvo el manifiesto de particion
+data/*
+!data/manifest.json
 *.pth
 *.pt
 *.ckpt

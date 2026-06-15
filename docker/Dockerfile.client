@@ -1,0 +1,39 @@
+# Nodo cliente Flower — base CUDA para acceder a la RTX 4060 via NVIDIA Container Toolkit.
+# La imagen base (12.4.1-base) fue verificada en Fase 2: nvidia-smi la detecta correctamente.
+FROM nvidia/cuda:12.4.1-base-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+WORKDIR /app
+
+# Python 3.10 + pip + dependencias del sistema
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3.10 \
+        python3.10-dev \
+        python3-pip \
+        openssl \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf python3.10 /usr/bin/python \
+    && ln -sf pip3 /usr/bin/pip
+
+# PyTorch con CUDA 12.4 — mismo indice que el entorno WSL verificado en Fase 3.
+# Se instala ANTES de requirements.txt para evitar que pip sobreescriba con la
+# build de CPU si la resuelve desde PyPI.
+RUN pip install --no-cache-dir \
+        torch==2.6.0+cu124 \
+        torchvision==0.21.0+cu124 \
+        --index-url https://download.pytorch.org/whl/cu124
+
+# Resto del stack desde PyPI
+RUN pip install --no-cache-dir \
+        flwr==1.30.0 \
+        opacus==1.6.0 \
+        filelock==3.29.0 \
+        Pillow \
+        pandas
+
+# Codigo fuente
+COPY src/ src/
+
+# NODE_ID, SERVER_HOST y SERVER_PORT se inyectan desde docker-compose.yml
+ENTRYPOINT ["python", "-m", "src.client.client"]

@@ -1,0 +1,101 @@
+# docker-compose.yml — Plataforma FL federada (Sprint 1: FedAvg sin DP)
+#
+# Servicios:
+#   aggregator  — servidor Flower con FedAvg y mTLS
+#   node_1/2/3  — nodos cliente con entrenamiento local y lock de GPU compartido
+#
+# Uso:
+#   cd ~/tfg && docker compose -f docker/docker-compose.yml up --build
+#
+# Para correr N rondas distintas:
+#   FL_ROUNDS=5 docker compose -f docker/docker-compose.yml up
+#
+# Para captura de trafico (OE1):
+#   docker exec -it aggregator tcpdump -i eth0 -w /tmp/fl_traffic.pcap port 8080
+
+x-client-base: &client-base
+  build:
+    context: ..
+    dockerfile: docker/Dockerfile.client
+  volumes:
+    - ../data:/app/data:ro        # dataset: solo lectura
+    - ../certs:/app/certs:ro      # PKI mTLS: solo lectura
+    - gpu_lock:/tmp               # volumen compartido para el filelock de GPU
+  environment:
+    SERVER_HOST: aggregator
+    SERVER_PORT: "8080"
+    GPU_LOCK_PATH: /tmp/gpu.lock
+  networks:
+    - fl_net
+  depends_on:
+    aggregator:
+      condition: service_healthy
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: 1
+            capabilities: [gpu]
+  restart: "no"
+
+services:
+
+  # ---------- Servidor / Agregador ----------
+  aggregator:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.server
+    volumes:
+      - ../certs:/app/certs:ro
+    ports:
+      - "8080:8080"
+    environment:
+      FL_ROUNDS: "${FL_ROUNDS:-2}"
+    networks:
+      - fl_net
+    command: ["--rounds", "${FL_ROUNDS:-2}", "--min-clients", "3"]
+    healthcheck:
+      # El servidor tarda ~3 s en estar listo; esperamos hasta 30 s.
+      test: ["CMD-SHELL", "python -c \"import socket; s=socket.create_connection(('localhost',8080),2)\" 2>/dev/null && echo ok || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+    restart: "no"
+
+  # ---------- Nodo 1 — hospital general (Infiltration dominante) ----------
+  node_1:
+    <<: *client-base
+    environment:
+      NODE_ID: node_1
+      SERVER_HOST: aggregator
+      SERVER_PORT: "8080"
+      GPU_LOCK_PATH: /tmp/gpu.lock
+
+  # ---------- Nodo 2 — cardiotoracico/pleural (Effusion/Atelectasis) ----------
+  node_2:
+    <<: *client-base
+    environment:
+      NODE_ID: node_2
+      SERVER_HOST: aggregator
+      SERVER_PORT: "8080"
+      GPU_LOCK_PATH: /tmp/gpu.lock
+
+  # ---------- Nodo 3 — oncologico/nodular (Mass/Nodule) ----------
+  node_3:
+    <<: *client-base
+    environment:
+      NODE_ID: node_3
+      SERVER_HOST: aggregator
+      SERVER_PORT: "8080"
+      GPU_LOCK_PATH: /tmp/gpu.lock
+
+# ---------- Volumen compartido para el lock de GPU ----------
+volumes:
+  gpu_lock:
+
+# ---------- Red interna del consorcio ----------
+networks:
+  fl_net:
+    driver: bridge
