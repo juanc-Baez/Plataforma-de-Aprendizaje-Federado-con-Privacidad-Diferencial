@@ -39,7 +39,6 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-CERTS_DIR   = Path(__file__).parent.parent.parent / "certs"
 GPU_LOCK    = Path(os.environ.get("GPU_LOCK_PATH", "/tmp/gpu.lock"))
 
 # Hiperparametros de entrenamiento local (Sprint 1, sin DP).
@@ -157,24 +156,18 @@ class FederatedClient(fl.client.NumPyClient):
         return avg_loss, len(self.val_loader.dataset), {"loss": avg_loss}
 
 
-def load_certs() -> Tuple[bytes, bytes, bytes]:
-    node_id = os.environ.get("NODE_ID", "node_1")
-    ca   = (CERTS_DIR / "ca.crt").read_bytes()
-    cert = (CERTS_DIR / f"{node_id}.crt").read_bytes()
-    key  = (CERTS_DIR / f"{node_id}.key").read_bytes()
-    return ca, cert, key
-
-
 def main(node_id: str, server_host: str, server_port: int) -> None:
-    ca, cert, key = load_certs()
+    # Camino A: el cliente Flower conecta en CLARO a su sidecar nginx local
+    # (node_X_proxy). Ese sidecar inicia mTLS presentando el certificado X.509 del
+    # nodo al gateway del agregador, que lo valida contra la CA. La seguridad de
+    # transporte vive en los proxies, no en Flower. Ver docker/nginx/node_proxy.conf.
     client = FederatedClient(node_id)
-    log.info("%s: conectando a %s:%d con mTLS.", node_id, server_host, server_port)
+    log.info("%s: conectando a %s:%d (gRPC interno -> sidecar mTLS).",
+             node_id, server_host, server_port)
     fl.client.start_client(
         server_address=f"{server_host}:{server_port}",
         client=client.to_client(),
-        root_certificates=ca,
-        certificate_chain=cert,
-        private_key=key,
+        insecure=True,
     )
 
 

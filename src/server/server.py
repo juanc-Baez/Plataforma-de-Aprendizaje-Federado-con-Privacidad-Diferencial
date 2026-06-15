@@ -3,22 +3,26 @@ Agregador Flower — Sprint 1 (FedAvg sin DP).
 
 Responsabilidades en Sprint 1:
   - Coordinar rondas FedAvg: distribuir pesos, recibir actualizaciones, agregar.
-  - Autenticar los 3 nodos via mTLS (X.509 firmados por la CA del consorcio).
   - Loggear inicio/fin de cada ronda con metricas de loss del cliente.
+
+Seguridad (Camino A): el agregador corre gRPC EN CLARO en la red interna del
+consorcio. La terminacion de TLS/mTLS la hace el sidecar nginx `aggregator_proxy`,
+que EXIGE y verifica el certificado X.509 de cada nodo contra la CA del consorcio
+antes de dejar pasar el trafico (ssl_verify_client on). Asi mTLS X.509 es literal y
+la PKI sigue siendo el corazon de la gobernanza. Ver docker/nginx/aggregator_proxy.conf.
 
 Sprint 2 agregara: accountant de epsilon, deteccion de presupuesto, SQLite.
 Sprint 3 agregara: evaluacion global del modelo en cada ronda.
 
 Uso (dentro del contenedor o directo):
-    python -m src.server.server --rounds 2 --min-clients 3
+    python -m src.server.server --rounds 2 --min-clients 3 --port 9092
 """
 import argparse
 import logging
-from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Tuple
 
 import flwr as fl
-from flwr.common import Metrics, Parameters, Scalar
+from flwr.common import Metrics
 
 logging.basicConfig(
     level=logging.INFO,
@@ -26,8 +30,6 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 log = logging.getLogger(__name__)
-
-CERTS_DIR = Path(__file__).parent.parent.parent / "certs"
 
 
 def weighted_average(metrics: List[Tuple[int, Metrics]]) -> Metrics:
@@ -83,20 +85,12 @@ def build_strategy(min_clients: int) -> fl.server.strategy.Strategy:
     )
 
 
-def load_certs() -> Tuple[bytes, bytes, bytes]:
-    """Lee los certificados mTLS del servidor desde certs/."""
-    ca   = (CERTS_DIR / "ca.crt").read_bytes()
-    cert = (CERTS_DIR / "server.crt").read_bytes()
-    key  = (CERTS_DIR / "server.key").read_bytes()
-    return ca, cert, key
-
-
 def main(rounds: int, min_clients: int, host: str, port: int) -> None:
-    ca, cert, key = load_certs()
     strategy = build_strategy(min_clients)
 
+    # gRPC EN CLARO en la red interna: el sidecar nginx termina TLS/mTLS por delante.
     log.info(
-        "Iniciando agregador en %s:%d | rondas=%d | min_clientes=%d | mTLS=ON",
+        "Iniciando agregador (gRPC interno) en %s:%d | rondas=%d | min_clientes=%d",
         host, port, rounds, min_clients,
     )
 
@@ -104,17 +98,16 @@ def main(rounds: int, min_clients: int, host: str, port: int) -> None:
         server_address=f"{host}:{port}",
         config=fl.server.ServerConfig(num_rounds=rounds),
         strategy=strategy,
-        certificates=(ca, cert, key),
     )
 
     log.info("Federacion completada en %d rondas.", rounds)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Agregador Flower con FedAvg y mTLS")
+    parser = argparse.ArgumentParser(description="Agregador Flower con FedAvg (gRPC interno)")
     parser.add_argument("--rounds",      type=int, default=2,          help="Numero de rondas de federacion")
     parser.add_argument("--min-clients", type=int, default=3,          help="Minimo de nodos requeridos")
     parser.add_argument("--host",        type=str, default="0.0.0.0",  help="Interfaz de escucha")
-    parser.add_argument("--port",        type=int, default=8080,       help="Puerto gRPC")
+    parser.add_argument("--port",        type=int, default=9092,       help="Puerto gRPC interno")
     args = parser.parse_args()
     main(args.rounds, args.min_clients, args.host, args.port)

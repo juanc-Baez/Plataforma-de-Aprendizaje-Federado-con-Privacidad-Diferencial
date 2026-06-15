@@ -1,35 +1,32 @@
 # docker-compose.yml — Plataforma FL federada (Sprint 1: FedAvg sin DP)
 #
-# Servicios:
-#   aggregator  — servidor Flower con FedAvg y mTLS
-#   node_1/2/3  — nodos cliente con entrenamiento local y lock de GPU compartido
+# Arquitectura de seguridad (Camino A): mTLS X.509 terminado en sidecars nginx.
+#
+#   node_X (Flower client, gRPC plano)
+#     -> node_X_proxy (nginx, presenta node_X.crt) --mTLS X.509-->
+#        aggregator_proxy (nginx, ssl_verify_client on, valida vs CA) --gRPC plano-->
+#        aggregator (Flower server)
+#
+# Flower corre en claro dentro de cada frontera de confianza; el mTLS vive entre
+# los proxies (la frontera inter-institucion). La PKI X.509 (CA + certs) es la
+# autenticacion de nodos de OE1.
 #
 # Uso:
 #   cd ~/tfg && docker compose -f docker/docker-compose.yml up --build
 #
-# Para correr N rondas distintas:
-#   FL_ROUNDS=5 docker compose -f docker/docker-compose.yml up
-#
-# Para captura de trafico (OE1):
-#   docker exec -it aggregator tcpdump -i eth0 -w /tmp/fl_traffic.pcap port 8080
+# Evidencia OE1 (en otra terminal):
+#   docker logs docker-aggregator_proxy-1     # DN de cada nodo + verify=SUCCESS
+#   docker exec aggregator_proxy tcpdump -i eth0 -w /tmp/mtls.pcap port 8443
 
 x-client-base: &client-base
   build:
     context: ..
     dockerfile: docker/Dockerfile.client
   volumes:
-    - ../data:/app/data:ro        # dataset: solo lectura
-    - ../certs:/app/certs:ro      # PKI mTLS: solo lectura
-    - gpu_lock:/tmp               # volumen compartido para el filelock de GPU
-  environment:
-    SERVER_HOST: aggregator
-    SERVER_PORT: "8080"
-    GPU_LOCK_PATH: /tmp/gpu.lock
+    - ../data:/app/data:ro          # dataset: solo lectura
+    - gpu_lock:/tmp                 # volumen compartido para el filelock de GPU
   networks:
     - fl_net
-  depends_on:
-    aggregator:
-      condition: service_healthy
   deploy:
     resources:
       reservations:
@@ -39,57 +36,102 @@ x-client-base: &client-base
             capabilities: [gpu]
   restart: "no"
 
+x-node-proxy-base: &node-proxy-base
+  image: nginx:1.27-alpine
+  networks:
+    - fl_net
+  depends_on:
+    - aggregator_proxy
+  restart: "no"
+
 services:
 
-  # ---------- Servidor / Agregador ----------
+  # ======================= Lado servidor =======================
+
+  # Agregador Flower — gRPC EN CLARO, solo accesible en la red interna.
   aggregator:
     build:
       context: ..
       dockerfile: docker/Dockerfile.server
-    volumes:
-      - ../certs:/app/certs:ro
-    ports:
-      - "8080:8080"
     environment:
       FL_ROUNDS: "${FL_ROUNDS:-2}"
     networks:
       - fl_net
-    command: ["--rounds", "${FL_ROUNDS:-2}", "--min-clients", "3"]
-    healthcheck:
-      # El servidor tarda ~3 s en estar listo; esperamos hasta 30 s.
-      test: ["CMD-SHELL", "python -c \"import socket; s=socket.create_connection(('localhost',8080),2)\" 2>/dev/null && echo ok || exit 1"]
-      interval: 5s
-      timeout: 3s
-      retries: 6
-      start_period: 10s
+    command: ["--rounds", "${FL_ROUNDS:-2}", "--min-clients", "3", "--port", "9092"]
     restart: "no"
 
-  # ---------- Nodo 1 — hospital general (Infiltration dominante) ----------
+  # Gateway mTLS del consorcio — EXIGE cert X.509 de cada nodo (ssl_verify_client on).
+  aggregator_proxy:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./nginx/aggregator_proxy.conf:/etc/nginx/nginx.conf:ro
+      - ../certs/ca.crt:/etc/nginx/certs/ca.crt:ro
+      - ../certs/server.crt:/etc/nginx/certs/server.crt:ro
+      - ../certs/server.key:/etc/nginx/certs/server.key:ro
+    ports:
+      - "8443:8443"           # expuesto al host para captura de trafico (OE1)
+    networks:
+      - fl_net
+    depends_on:
+      - aggregator
+    restart: "no"
+
+  # ======================= Nodo 1 (hospital general) =======================
   node_1:
     <<: *client-base
     environment:
       NODE_ID: node_1
-      SERVER_HOST: aggregator
+      SERVER_HOST: node_1_proxy
       SERVER_PORT: "8080"
       GPU_LOCK_PATH: /tmp/gpu.lock
+    depends_on:
+      - node_1_proxy
 
-  # ---------- Nodo 2 — cardiotoracico/pleural (Effusion/Atelectasis) ----------
+  node_1_proxy:
+    <<: *node-proxy-base
+    volumes:
+      - ./nginx/node_proxy.conf:/etc/nginx/nginx.conf:ro
+      - ../certs/ca.crt:/etc/nginx/certs/ca.crt:ro
+      - ../certs/node_1.crt:/etc/nginx/certs/node.crt:ro
+      - ../certs/node_1.key:/etc/nginx/certs/node.key:ro
+
+  # ======================= Nodo 2 (cardiotoracico) =======================
   node_2:
     <<: *client-base
     environment:
       NODE_ID: node_2
-      SERVER_HOST: aggregator
+      SERVER_HOST: node_2_proxy
       SERVER_PORT: "8080"
       GPU_LOCK_PATH: /tmp/gpu.lock
+    depends_on:
+      - node_2_proxy
 
-  # ---------- Nodo 3 — oncologico/nodular (Mass/Nodule) ----------
+  node_2_proxy:
+    <<: *node-proxy-base
+    volumes:
+      - ./nginx/node_proxy.conf:/etc/nginx/nginx.conf:ro
+      - ../certs/ca.crt:/etc/nginx/certs/ca.crt:ro
+      - ../certs/node_2.crt:/etc/nginx/certs/node.crt:ro
+      - ../certs/node_2.key:/etc/nginx/certs/node.key:ro
+
+  # ======================= Nodo 3 (oncologico) =======================
   node_3:
     <<: *client-base
     environment:
       NODE_ID: node_3
-      SERVER_HOST: aggregator
+      SERVER_HOST: node_3_proxy
       SERVER_PORT: "8080"
       GPU_LOCK_PATH: /tmp/gpu.lock
+    depends_on:
+      - node_3_proxy
+
+  node_3_proxy:
+    <<: *node-proxy-base
+    volumes:
+      - ./nginx/node_proxy.conf:/etc/nginx/nginx.conf:ro
+      - ../certs/ca.crt:/etc/nginx/certs/ca.crt:ro
+      - ../certs/node_3.crt:/etc/nginx/certs/node.crt:ro
+      - ../certs/node_3.key:/etc/nginx/certs/node.key:ro
 
 # ---------- Volumen compartido para el lock de GPU ----------
 volumes:

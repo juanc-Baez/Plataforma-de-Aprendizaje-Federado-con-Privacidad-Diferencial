@@ -20,7 +20,7 @@ RUN pip install --no-cache-dir \
 # Codigo fuente
 COPY src/ src/
 
-EXPOSE 8080
+EXPOSE 9092
 
 ENTRYPOINT ["python", "-m", "src.server.server"]
-CMD ["--rounds", "2", "--min-clients", "3"]
+CMD ["--rounds", "2", "--min-clients", "3", "--port", "9092"]
