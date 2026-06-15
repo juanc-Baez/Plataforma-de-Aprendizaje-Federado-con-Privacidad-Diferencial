@@ -1,0 +1,33 @@
+# Datos y modelos (nunca al repo)
+data/
+*.pth
+*.pt
+*.ckpt
+
+# PKI / certificados — CRÍTICO, nunca subir claves privadas
+certs/
+*.pem
+*.key
+*.crt
+*.csr
+*.srl
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Base de métricas (generada)
+*.db
+*.sqlite
+*.sqlite3
+
+# Logs y salidas
+logs/
+outputs/
+*.log
+
+# Sistema
+.DS_Store
