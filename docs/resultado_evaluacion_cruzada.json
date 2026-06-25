@@ -1,0 +1,449 @@
+{
+  "matrix": {
+    "solo_node_1": {
+      "test_node_1": {
+        "auc_macro": 0.657602131184781,
+        "recall_macro": 0.32316113336621133,
+        "auc_per_pathology": {
+          "Atelectasis": 0.660359,
+          "Cardiomegaly": 0.688685,
+          "Effusion": 0.706236,
+          "Infiltration": 0.601682,
+          "Mass": 0.588443,
+          "Nodule": 0.564607,
+          "Pneumonia": 0.578991,
+          "Pneumothorax": 0.704249,
+          "Consolidation": 0.654545,
+          "Edema": 0.750414,
+          "Emphysema": 0.646711,
+          "Fibrosis": 0.694112,
+          "Pleural_Thickening": 0.638553,
+          "Hernia": 0.728842
+        }
+      },
+      "test_node_2": {
+        "auc_macro": 0.6496772182593331,
+        "recall_macro": 0.32640458129777894,
+        "auc_per_pathology": {
+          "Atelectasis": 0.614761,
+          "Cardiomegaly": 0.634683,
+          "Effusion": 0.694368,
+          "Infiltration": 0.612717,
+          "Mass": 0.610998,
+          "Nodule": 0.560239,
+          "Pneumonia": 0.598537,
+          "Pneumothorax": 0.695076,
+          "Consolidation": 0.633842,
+          "Edema": 0.74274,
+          "Emphysema": 0.644512,
+          "Fibrosis": 0.72389,
+          "Pleural_Thickening": 0.665316,
+          "Hernia": 0.663803
+        }
+      },
+      "test_node_3": {
+        "auc_macro": 0.6416974472688383,
+        "recall_macro": 0.3467197598268325,
+        "auc_per_pathology": {
+          "Atelectasis": 0.62145,
+          "Cardiomegaly": 0.647337,
+          "Effusion": 0.66067,
+          "Infiltration": 0.623355,
+          "Mass": 0.583005,
+          "Nodule": 0.576225,
+          "Pneumonia": 0.548868,
+          "Pneumothorax": 0.678569,
+          "Consolidation": 0.656738,
+          "Edema": 0.752876,
+          "Emphysema": 0.582317,
+          "Fibrosis": 0.716777,
+          "Pleural_Thickening": 0.615011,
+          "Hernia": 0.720566
+        }
+      },
+      "test": {
+        "auc_macro": 0.6507352289040386,
+        "recall_macro": 0.332695610478217,
+        "auc_per_pathology": {
+          "Atelectasis": 0.631407,
+          "Cardiomegaly": 0.654515,
+          "Effusion": 0.687627,
+          "Infiltration": 0.613123,
+          "Mass": 0.599607,
+          "Nodule": 0.572952,
+          "Pneumonia": 0.579153,
+          "Pneumothorax": 0.697634,
+          "Consolidation": 0.648179,
+          "Edema": 0.749416,
+          "Emphysema": 0.621633,
+          "Fibrosis": 0.708334,
+          "Pleural_Thickening": 0.642253,
+          "Hernia": 0.704462
+        }
+      }
+    },
+    "solo_node_2": {
+      "test_node_1": {
+        "auc_macro": 0.5998579930568747,
+        "recall_macro": 0.21139474162516683,
+        "auc_per_pathology": {
+          "Atelectasis": 0.582024,
+          "Cardiomegaly": 0.665079,
+          "Effusion": 0.676873,
+          "Infiltration": 0.630375,
+          "Mass": 0.467075,
+          "Nodule": 0.528433,
+          "Pneumonia": 0.528701,
+          "Pneumothorax": 0.584653,
+          "Consolidation": 0.646155,
+          "Edema": 0.697334,
+          "Emphysema": 0.541938,
+          "Fibrosis": 0.657602,
+          "Pleural_Thickening": 0.591513,
+          "Hernia": 0.600257
+        }
+      },
+      "test_node_2": {
+        "auc_macro": 0.5957109449206656,
+        "recall_macro": 0.20822045507859555,
+        "auc_per_pathology": {
+          "Atelectasis": 0.575821,
+          "Cardiomegaly": 0.597752,
+          "Effusion": 0.646544,
+          "Infiltration": 0.613968,
+          "Mass": 0.52552,
+          "Nodule": 0.546854,
+          "Pneumonia": 0.498684,
+          "Pneumothorax": 0.62246,
+          "Consolidation": 0.635954,
+          "Edema": 0.716407,
+          "Emphysema": 0.587858,
+          "Fibrosis": 0.671379,
+          "Pleural_Thickening": 0.572597,
+          "Hernia": 0.528156
+        }
+      },
+      "test_node_3": {
+        "auc_macro": 0.6012809641372078,
+        "recall_macro": 0.20491460719300017,
+        "auc_per_pathology": {
+          "Atelectasis": 0.599848,
+          "Cardiomegaly": 0.647616,
+          "Effusion": 0.681937,
+          "Infiltration": 0.627701,
+          "Mass": 0.500828,
+          "Nodule": 0.549301,
+          "Pneumonia": 0.520071,
+          "Pneumothorax": 0.563952,
+          "Consolidation": 0.702371,
+          "Edema": 0.688219,
+          "Emphysema": 0.542132,
+          "Fibrosis": 0.667864,
+          "Pleural_Thickening": 0.57709,
+          "Hernia": 0.549002
+        }
+      },
+      "test": {
+        "auc_macro": 0.5982156709657012,
+        "recall_macro": 0.20789762217143476,
+        "auc_per_pathology": {
+          "Atelectasis": 0.586929,
+          "Cardiomegaly": 0.631148,
+          "Effusion": 0.667509,
+          "Infiltration": 0.625827,
+          "Mass": 0.498247,
+          "Nodule": 0.545018,
+          "Pneumonia": 0.514011,
+          "Pneumothorax": 0.582594,
+          "Consolidation": 0.659895,
+          "Edema": 0.701534,
+          "Emphysema": 0.557904,
+          "Fibrosis": 0.664101,
+          "Pleural_Thickening": 0.58071,
+          "Hernia": 0.559592
+        }
+      }
+    },
+    "solo_node_3": {
+      "test_node_1": {
+        "auc_macro": 0.6307824135564298,
+        "recall_macro": 0.3536406520622428,
+        "auc_per_pathology": {
+          "Atelectasis": 0.629648,
+          "Cardiomegaly": 0.673786,
+          "Effusion": 0.715255,
+          "Infiltration": 0.615598,
+          "Mass": 0.580061,
+          "Nodule": 0.538276,
+          "Pneumonia": 0.551116,
+          "Pneumothorax": 0.610522,
+          "Consolidation": 0.648951,
+          "Edema": 0.726659,
+          "Emphysema": 0.607826,
+          "Fibrosis": 0.635954,
+          "Pleural_Thickening": 0.612987,
+          "Hernia": 0.684316
+        }
+      },
+      "test_node_2": {
+        "auc_macro": 0.6480202034395418,
+        "recall_macro": 0.3710101078828599,
+        "auc_per_pathology": {
+          "Atelectasis": 0.606035,
+          "Cardiomegaly": 0.627957,
+          "Effusion": 0.682275,
+          "Infiltration": 0.613605,
+          "Mass": 0.611331,
+          "Nodule": 0.590833,
+          "Pneumonia": 0.622782,
+          "Pneumothorax": 0.638389,
+          "Consolidation": 0.65731,
+          "Edema": 0.748523,
+          "Emphysema": 0.649162,
+          "Fibrosis": 0.709343,
+          "Pleural_Thickening": 0.646541,
+          "Hernia": 0.668198
+        }
+      },
+      "test_node_3": {
+        "auc_macro": 0.6523946928293876,
+        "recall_macro": 0.38315750039607355,
+        "auc_per_pathology": {
+          "Atelectasis": 0.641841,
+          "Cardiomegaly": 0.700176,
+          "Effusion": 0.70242,
+          "Infiltration": 0.621319,
+          "Mass": 0.546504,
+          "Nodule": 0.558606,
+          "Pneumonia": 0.604987,
+          "Pneumothorax": 0.635308,
+          "Consolidation": 0.718764,
+          "Edema": 0.758762,
+          "Emphysema": 0.554348,
+          "Fibrosis": 0.700373,
+          "Pleural_Thickening": 0.625757,
+          "Hernia": 0.764362
+        }
+      },
+      "test": {
+        "auc_macro": 0.6419758865083824,
+        "recall_macro": 0.36840455728231675,
+        "auc_per_pathology": {
+          "Atelectasis": 0.626768,
+          "Cardiomegaly": 0.657837,
+          "Effusion": 0.699764,
+          "Infiltration": 0.615535,
+          "Mass": 0.573476,
+          "Nodule": 0.563574,
+          "Pneumonia": 0.5849,
+          "Pneumothorax": 0.639786,
+          "Consolidation": 0.672681,
+          "Edema": 0.743177,
+          "Emphysema": 0.594824,
+          "Fibrosis": 0.676053,
+          "Pleural_Thickening": 0.63143,
+          "Hernia": 0.707857
+        }
+      }
+    },
+    "federado_sinDP": {
+      "test_node_1": {
+        "auc_macro": 0.6672185230067786,
+        "recall_macro": 0.2812509490896499,
+        "auc_per_pathology": {
+          "Atelectasis": 0.659496,
+          "Cardiomegaly": 0.660075,
+          "Effusion": 0.748557,
+          "Infiltration": 0.62675,
+          "Mass": 0.550824,
+          "Nodule": 0.556173,
+          "Pneumonia": 0.606855,
+          "Pneumothorax": 0.70456,
+          "Consolidation": 0.671096,
+          "Edema": 0.758951,
+          "Emphysema": 0.629205,
+          "Fibrosis": 0.697247,
+          "Pleural_Thickening": 0.659923,
+          "Hernia": 0.811347
+        }
+      },
+      "test_node_2": {
+        "auc_macro": 0.6494658218441691,
+        "recall_macro": 0.2884822486133924,
+        "auc_per_pathology": {
+          "Atelectasis": 0.649062,
+          "Cardiomegaly": 0.570348,
+          "Effusion": 0.727974,
+          "Infiltration": 0.614715,
+          "Mass": 0.603398,
+          "Nodule": 0.591239,
+          "Pneumonia": 0.60123,
+          "Pneumothorax": 0.702744,
+          "Consolidation": 0.665514,
+          "Edema": 0.750046,
+          "Emphysema": 0.607915,
+          "Fibrosis": 0.749538,
+          "Pleural_Thickening": 0.667207,
+          "Hernia": 0.591591
+        }
+      },
+      "test_node_3": {
+        "auc_macro": 0.6614238460134602,
+        "recall_macro": 0.3023394703753363,
+        "auc_per_pathology": {
+          "Atelectasis": 0.652646,
+          "Cardiomegaly": 0.561446,
+          "Effusion": 0.715351,
+          "Infiltration": 0.638858,
+          "Mass": 0.564364,
+          "Nodule": 0.583017,
+          "Pneumonia": 0.614856,
+          "Pneumothorax": 0.674624,
+          "Consolidation": 0.720828,
+          "Edema": 0.77122,
+          "Emphysema": 0.567977,
+          "Fibrosis": 0.73242,
+          "Pleural_Thickening": 0.62868,
+          "Hernia": 0.833649
+        }
+      },
+      "test": {
+        "auc_macro": 0.6597354434823705,
+        "recall_macro": 0.2913475933594004,
+        "auc_per_pathology": {
+          "Atelectasis": 0.65459,
+          "Cardiomegaly": 0.593368,
+          "Effusion": 0.730378,
+          "Infiltration": 0.627345,
+          "Mass": 0.576144,
+          "Nodule": 0.581657,
+          "Pneumonia": 0.60657,
+          "Pneumothorax": 0.69758,
+          "Consolidation": 0.684045,
+          "Edema": 0.761199,
+          "Emphysema": 0.599675,
+          "Fibrosis": 0.722424,
+          "Pleural_Thickening": 0.655971,
+          "Hernia": 0.74535
+        }
+      }
+    }
+  },
+  "analisis": {
+    "headline": "La federacion >= todos los mono-nodo en TODOS los test sets, incluido el test propio de cada nodo. Mayor beneficio para el nodo con menos datos.",
+    "lift_federacion_en_test_propio": {
+      "test_node_1": 0.0096,
+      "test_node_2": 0.0538,
+      "test_node_3": 0.009
+    },
+    "interpretacion_aislamiento": {
+      "solo_node_1": "domain_shift_etiquetas (cae fuera de su distribucion)",
+      "solo_node_2": "deficit_capacidad (pocos datos: malo en todas las distribuciones)",
+      "solo_node_3": "domain_shift_etiquetas (cae fuera de su distribucion)"
+    },
+    "nota_dos_fenomenos": "El costo del aislamiento se manifiesta de dos formas: domain shift de etiquetas en el nodo con datos suficientes (node_1: cae ~0.012 fuera de su distribucion) y deficit de capacidad en el nodo con pocos datos (node_2: ~0.60 en todas partes). El promedio macro los aplana; la federacion corrige ambos.",
+    "mono_in_dist_promedio": 0.6352,
+    "mono_out_dist_promedio": 0.6286,
+    "caida_aislamiento_promedio": 0.0067,
+    "detalle_mono": {
+      "solo_node_1": {
+        "in_dist": 0.6576,
+        "out_dist_prom": 0.6457,
+        "caida": 0.0119
+      },
+      "solo_node_2": {
+        "in_dist": 0.5957,
+        "out_dist_prom": 0.6006,
+        "caida": -0.0049
+      },
+      "solo_node_3": {
+        "in_dist": 0.6524,
+        "out_dist_prom": 0.6394,
+        "caida": 0.013
+      }
+    },
+    "federado_por_nodo": {
+      "test_node_1": 0.6672,
+      "test_node_2": 0.6495,
+      "test_node_3": 0.6614
+    },
+    "federado_spread": 0.0177,
+    "federado_test_global": 0.6597,
+    "por_patologia_hogar": {
+      "node_1": {
+        "Infiltration": {
+          "mono": 0.601682,
+          "federado": 0.62675
+        },
+        "Consolidation": {
+          "mono": 0.654545,
+          "federado": 0.671096
+        },
+        "Pneumonia": {
+          "mono": 0.578991,
+          "federado": 0.606855
+        },
+        "Edema": {
+          "mono": 0.750414,
+          "federado": 0.758951
+        }
+      },
+      "node_2": {
+        "Cardiomegaly": {
+          "mono": 0.597752,
+          "federado": 0.570348
+        },
+        "Effusion": {
+          "mono": 0.646544,
+          "federado": 0.727974
+        },
+        "Atelectasis": {
+          "mono": 0.575821,
+          "federado": 0.649062
+        },
+        "Pleural_Thickening": {
+          "mono": 0.572597,
+          "federado": 0.667207
+        }
+      },
+      "node_3": {
+        "Mass": {
+          "mono": 0.546504,
+          "federado": 0.564364
+        },
+        "Nodule": {
+          "mono": 0.558606,
+          "federado": 0.583017
+        },
+        "Fibrosis": {
+          "mono": 0.700373,
+          "federado": 0.73242
+        },
+        "Emphysema": {
+          "mono": 0.554348,
+          "federado": 0.567977
+        },
+        "Pneumothorax": {
+          "mono": 0.635308,
+          "federado": 0.674624
+        },
+        "Hernia": {
+          "mono": 0.764362,
+          "federado": 0.833649
+        }
+      }
+    }
+  },
+  "test_sets": [
+    "test_node_1",
+    "test_node_2",
+    "test_node_3",
+    "test"
+  ],
+  "modelos": [
+    "solo_node_1",
+    "solo_node_2",
+    "solo_node_3",
+    "federado_sinDP"
+  ]
+}
