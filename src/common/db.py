@@ -1,0 +1,557 @@
+"""
+Persistencia SQLite — store de entidades del entrenamiento federado.
+
+Implementa el esquema CONVERGIDO de la tesis (diagrama ER de persistencia +
+Anexo A, ya unificados). Es la fundacion de HU-006 y la fuente del panel
+(HU-007/008/009), la exportacion (HU-010) y la evaluacion (HU-011). NO es un
+"log de metricas": modela el entrenamiento como una ENTIDAD con ciclo de vida.
+
+Modelo de datos (nombres en español, igual que el ER de la tesis):
+    experiments ──< rounds ──< node_round_metrics >── nodes
+    experiments ──| model_evaluations (0..1)
+    nodes  = registro GLOBAL del consorcio (HU-002); NO atado a un experimento.
+             La participacion por experimento queda en node_round_metrics.
+
+Identidad: `run_id` (TEXT) es la clave de negocio del experimento (clase
+Experiment del diagrama de clases). Las PKs de rounds y node_round_metrics son
+COMPUESTAS sobre run_id (no surrogadas), igual que el ER.
+
+Estados del experimento (HU-005 AC4 exige distinguirlos):
+    configurado          -> creado, sin correr (HU-001 AC4)
+    en_curso             -> en ejecucion (Experiment.iniciar())
+    completado           -> finalizado por rondas (Experiment.finalizar())
+    detenido_privacidad  -> DETENIDO por presupuesto ε (Experiment.detener(motivo))
+    fallido              -> aborto por error
+
+Decision de metrica: problema multi-label desbalanceado donde
+accuracy engaña. Por ronda la metrica PRINCIPAL es `auc_global`; `accuracy_global`
+queda como secundaria (decision "mantener ambas").
+
+Concurrencia: el agregador ESCRIBE y el panel Streamlit LEE en paralelo. WAL
+permite lecturas sin bloquear la escritura.
+
+Ruta de la base: env TFG_DB_PATH (default ./outputs/tfg.db). En Docker apunta a
+un VOLUMEN escribible compartido entre agregador y panel. .db esta en .gitignore.
+"""
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, Iterator, List, Optional
+
+EPSILON_MAX = 10.0  # presupuesto maximo del marco metodologico (OG / HU-001 AC3)
+
+# Estados del experimento (EXPERIMENTS.estado / HU-005 AC4).
+ESTADO_CONFIGURADO         = "configurado"
+ESTADO_EN_CURSO            = "en_curso"
+ESTADO_COMPLETADO          = "completado"            # finalizado por rondas
+ESTADO_DETENIDO_PRIVACIDAD = "detenido_privacidad"   # presupuesto ε agotado
+ESTADO_FALLIDO             = "fallido"
+
+# Estados de ronda (ROUNDS.estado / HU-006 AC4).
+RONDA_EXITOSA = "exitosa"
+RONDA_FALLIDA = "fallida"
+
+_DEFAULT_DB_PATH = Path(__file__).parent.parent.parent / "outputs" / "tfg.db"
+
+
+def _db_path() -> Path:
+    return Path(os.environ.get("TFG_DB_PATH", str(_DEFAULT_DB_PATH)))
+
+
+def _now() -> str:
+    """Timestamp ISO-8601 en UTC (ordenable lexicograficamente)."""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _gen_run_id() -> str:
+    """run_id legible por defecto (la app puede pasar uno propio)."""
+    return f"run_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+
+
+# ----------------------------------------------------------------------
+# Conexion
+# ----------------------------------------------------------------------
+@contextmanager
+def get_conn(readonly: bool = False) -> Iterator[sqlite3.Connection]:
+    """
+    Conexion configurada. `readonly=True` para el panel (modo solo-lectura;
+    nunca puede corromper lo que el agregador escribe).
+
+    PRAGMA foreign_keys=ON   -> integridad referencial (no es default en SQLite).
+    PRAGMA journal_mode=WAL  -> lectores y escritor concurrentes sin bloqueo.
+    """
+    path = _db_path()
+    if readonly:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(path), timeout=30.0)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+# ----------------------------------------------------------------------
+# Esquema convergido (ER de persistencia + Anexo A)
+# ----------------------------------------------------------------------
+_SCHEMA = """
+-- EXPERIMENTS
+CREATE TABLE IF NOT EXISTS experiments (
+    run_id              TEXT PRIMARY KEY,
+    nombre              TEXT,
+    hiperparametros     TEXT NOT NULL,   -- JSON: {num_rounds, learning_rate, batch_size}
+    presupuesto_epsilon REAL NOT NULL CHECK (presupuesto_epsilon <= 10.0),  -- EPSILON_MAX
+    delta               REAL NOT NULL,
+    noise_multiplier    REAL,
+    estado              TEXT NOT NULL DEFAULT 'configurado',
+    motivo_finalizacion TEXT,
+    fecha_inicio        TEXT,
+    fecha_fin           TEXT
+);
+
+-- NODES: registro GLOBAL del consorcio (HU-002). node_id PK = control de duplicados.
+CREATE TABLE IF NOT EXISTS nodes (
+    node_id                 TEXT PRIMARY KEY,
+    fingerprint_certificado TEXT NOT NULL,
+    fecha_alta              TEXT NOT NULL
+);
+
+-- ROUNDS: metricas globales por ronda. PK compuesta (run_id, numero_ronda).
+-- auc_global = metrica principal (multi-label); accuracy_global = secundaria.
+CREATE TABLE IF NOT EXISTS rounds (
+    run_id           TEXT    NOT NULL,
+    numero_ronda     INTEGER NOT NULL,
+    auc_global       REAL,
+    accuracy_global  REAL,
+    loss_global      REAL,
+    epsilon_acumulado REAL,
+    estado           TEXT    NOT NULL DEFAULT 'exitosa',
+    timestamp        TEXT    NOT NULL,
+    PRIMARY KEY (run_id, numero_ronda),
+    FOREIGN KEY (run_id) REFERENCES experiments(run_id) ON DELETE CASCADE
+);
+
+-- NODE_ROUND_METRICS: metricas locales por nodo y ronda. PK compuesta.
+CREATE TABLE IF NOT EXISTS node_round_metrics (
+    run_id         TEXT    NOT NULL,
+    numero_ronda   INTEGER NOT NULL,
+    node_id        TEXT    NOT NULL,
+    loss_local     REAL,
+    accuracy_local REAL,
+    epsilon_local  REAL,
+    num_samples    INTEGER,             -- peso FedAvg (HU-004 AC3)
+    participated   INTEGER NOT NULL DEFAULT 1,  -- 0/1 (HU-009 AC3)
+    PRIMARY KEY (run_id, numero_ronda, node_id),
+    FOREIGN KEY (run_id, numero_ronda)
+        REFERENCES rounds(run_id, numero_ronda) ON DELETE CASCADE,
+    FOREIGN KEY (node_id) REFERENCES nodes(node_id)
+);
+
+-- MODEL_EVALUATIONS: evaluacion final sobre el test global (HU-011). 0..1 por experimento.
+CREATE TABLE IF NOT EXISTS model_evaluations (
+    run_id                 TEXT PRIMARY KEY,
+    auc_global             REAL,
+    auc_por_patologia      TEXT,   -- JSON: {patologia: auc}
+    precision_global       REAL,
+    recall_global          REAL,
+    f1_global              REAL,
+    path_modelo_exportado  TEXT,
+    arquitectura           TEXT,
+    num_parametros         INTEGER,
+    timestamp_evaluacion   TEXT NOT NULL,
+    FOREIGN KEY (run_id) REFERENCES experiments(run_id) ON DELETE CASCADE
+);
+"""
+
+
+def init_db() -> None:
+    """Crea el esquema si no existe. Idempotente."""
+    with get_conn() as conn:
+        conn.executescript(_SCHEMA)
+        conn.commit()
+
+
+# ----------------------------------------------------------------------
+# EXPERIMENTS (HU-001 / HU-005) — ciclo de vida iniciar/finalizar/detener
+# ----------------------------------------------------------------------
+def create_experiment(
+    nombre: str,
+    hiperparametros: Dict,
+    presupuesto_epsilon: float,
+    delta: float = 1e-5,
+    run_id: Optional[str] = None,
+) -> str:
+    """
+    Persiste una configuracion (HU-001 AC4) en estado 'configurado'. El CHECK
+    rechaza ε>10 a nivel de base (HU-001 AC3). `hiperparametros` se guarda como
+    JSON (num_rounds, learning_rate, batch_size, ...). Devuelve el run_id.
+    """
+    if presupuesto_epsilon > EPSILON_MAX:
+        raise ValueError(
+            f"presupuesto_epsilon={presupuesto_epsilon} excede ε≤{EPSILON_MAX}."
+        )
+    run_id = run_id or _gen_run_id()
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT INTO experiments
+               (run_id, nombre, hiperparametros, presupuesto_epsilon, delta, estado)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (run_id, nombre, json.dumps(hiperparametros),
+             presupuesto_epsilon, delta, ESTADO_CONFIGURADO),
+        )
+        conn.commit()
+    return run_id
+
+
+def iniciar_experimento(run_id: str) -> None:
+    """Experiment.iniciar(): pasa a 'en_curso' y sella fecha_inicio."""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE experiments SET estado = ?, fecha_inicio = ? WHERE run_id = ?",
+            (ESTADO_EN_CURSO, _now(), run_id),
+        )
+        conn.commit()
+
+
+def finalizar_experimento(run_id: str) -> None:
+    """Experiment.finalizar(): 'completado' por agotar rondas + fecha_fin."""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE experiments SET estado = ?, fecha_fin = ? WHERE run_id = ?",
+            (ESTADO_COMPLETADO, _now(), run_id),
+        )
+        conn.commit()
+
+
+def detener_experimento(run_id: str, motivo: str,
+                        estado: str = ESTADO_DETENIDO_PRIVACIDAD) -> None:
+    """Experiment.detener(motivo): estado terminal + motivo + fecha_fin (HU-005 AC4)."""
+    with get_conn() as conn:
+        conn.execute(
+            """UPDATE experiments
+               SET estado = ?, motivo_finalizacion = ?, fecha_fin = ?
+               WHERE run_id = ?""",
+            (estado, motivo, _now(), run_id),
+        )
+        conn.commit()
+
+
+def set_noise_multiplier(run_id: str, noise_multiplier: float) -> None:
+    """Guarda el ruido derivado por Opacus (audita HU-005 AC1)."""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE experiments SET noise_multiplier = ? WHERE run_id = ?",
+            (noise_multiplier, run_id),
+        )
+        conn.commit()
+
+
+def get_experiment(run_id: str) -> Optional[Dict]:
+    with get_conn(readonly=True) as conn:
+        row = conn.execute(
+            "SELECT * FROM experiments WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["hiperparametros"] = json.loads(d["hiperparametros"] or "{}")
+        return d
+
+
+def list_experiments() -> List[Dict]:
+    with get_conn(readonly=True) as conn:
+        rows = conn.execute(
+            "SELECT * FROM experiments ORDER BY rowid DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_latest_configured() -> Optional[Dict]:
+    """El experimento mas reciente listo para correr (lo lee el agregador)."""
+    with get_conn(readonly=True) as conn:
+        row = conn.execute(
+            "SELECT * FROM experiments WHERE estado = ? ORDER BY rowid DESC LIMIT 1",
+            (ESTADO_CONFIGURADO,),
+        ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["hiperparametros"] = json.loads(d["hiperparametros"] or "{}")
+        return d
+
+
+# ----------------------------------------------------------------------
+# NODES — registro global del consorcio (HU-002)
+# ----------------------------------------------------------------------
+class NodeAlreadyExists(Exception):
+    """node_id repetido (HU-002 AC3)."""
+
+
+def register_node(node_id: str, fingerprint_certificado: str) -> str:
+    """Alta de nodo en el consorcio. Rechaza node_id duplicado (HU-002 AC3)."""
+    with get_conn() as conn:
+        try:
+            conn.execute(
+                "INSERT INTO nodes (node_id, fingerprint_certificado, fecha_alta) "
+                "VALUES (?, ?, ?)",
+                (node_id, fingerprint_certificado, _now()),
+            )
+            conn.commit()
+            return node_id
+        except sqlite3.IntegrityError as exc:
+            raise NodeAlreadyExists(
+                f"El nodo '{node_id}' ya esta registrado en el consorcio."
+            ) from exc
+
+
+def list_nodes() -> List[Dict]:
+    with get_conn(readonly=True) as conn:
+        rows = conn.execute(
+            "SELECT * FROM nodes ORDER BY fecha_alta"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+# ----------------------------------------------------------------------
+# ROUNDS + NODE_ROUND_METRICS (HU-006)
+# ----------------------------------------------------------------------
+def record_round(
+    run_id: str,
+    numero_ronda: int,
+    auc_global: Optional[float],
+    accuracy_global: Optional[float],
+    loss_global: Optional[float],
+    epsilon_acumulado: Optional[float],
+    node_metrics: List[Dict],
+) -> None:
+    """
+    Persiste UNA ronda completa de forma ATOMICA (HU-006 AC1 + AC4): la metrica
+    global y los N registros por nodo entran en la MISMA transaccion. Si algo
+    falla, rollback total -> sin registros parciales, y se relanza el error.
+
+    node_metrics: lista de dicts con node_id, loss_local, accuracy_local,
+                  epsilon_local, num_samples, participated (0/1, default 1).
+    """
+    with get_conn() as conn:
+        try:
+            conn.execute("BEGIN")
+            conn.execute(
+                """INSERT INTO rounds
+                   (run_id, numero_ronda, auc_global, accuracy_global,
+                    loss_global, epsilon_acumulado, estado, timestamp)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (run_id, numero_ronda, auc_global, accuracy_global,
+                 loss_global, epsilon_acumulado, RONDA_EXITOSA, _now()),
+            )
+            conn.executemany(
+                """INSERT INTO node_round_metrics
+                   (run_id, numero_ronda, node_id, loss_local, accuracy_local,
+                    epsilon_local, num_samples, participated)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                [(run_id, numero_ronda, m["node_id"], m.get("loss_local"),
+                  m.get("accuracy_local"), m.get("epsilon_local"),
+                  m.get("num_samples"), int(m.get("participated", 1)))
+                 for m in node_metrics],
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def update_round_eval(run_id: str, numero_ronda: int,
+                      auc_global: Optional[float],
+                      accuracy_global: Optional[float]) -> None:
+    """
+    Rellena las métricas de evaluación por ronda (auc_global, accuracy_global) tras
+    la evaluación distribuida (HU-007/008). La ronda ya existe (creada en aggregate_fit).
+    """
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE rounds SET auc_global = ?, accuracy_global = ? "
+            "WHERE run_id = ? AND numero_ronda = ?",
+            (auc_global, accuracy_global, run_id, numero_ronda),
+        )
+        conn.commit()
+
+
+def mark_round_failed(run_id: str, numero_ronda: int) -> None:
+    """Registra una ronda fallida sin metricas (HU-006 AC4)."""
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO rounds
+               (run_id, numero_ronda, estado, timestamp)
+               VALUES (?, ?, ?, ?)""",
+            (run_id, numero_ronda, RONDA_FALLIDA, _now()),
+        )
+        conn.commit()
+
+
+def get_rounds(run_id: str) -> List[Dict]:
+    """Serie de rondas para los graficos del panel (HU-007/008)."""
+    with get_conn(readonly=True) as conn:
+        rows = conn.execute(
+            "SELECT * FROM rounds WHERE run_id = ? ORDER BY numero_ronda",
+            (run_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_node_metrics(run_id: str) -> List[Dict]:
+    """
+    Detalle por nodo a lo largo de las rondas (HU-009). `participated=0` queda
+    explicito para no interpolar nodos ausentes (HU-009 AC3).
+    """
+    with get_conn(readonly=True) as conn:
+        rows = conn.execute(
+            """SELECT * FROM node_round_metrics
+               WHERE run_id = ? ORDER BY node_id, numero_ronda""",
+            (run_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+# ----------------------------------------------------------------------
+# MODEL_EVALUATIONS (HU-011)
+# ----------------------------------------------------------------------
+def record_evaluation(
+    run_id: str,
+    auc_global: float,
+    auc_por_patologia: Dict[str, float],
+    precision_global: float,
+    recall_global: float,
+    f1_global: float,
+    path_modelo_exportado: str,
+    arquitectura: str,
+    num_parametros: int,
+) -> None:
+    """Persiste la evaluacion final (0..1 por experimento; INSERT OR REPLACE)."""
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT OR REPLACE INTO model_evaluations
+               (run_id, auc_global, auc_por_patologia, precision_global,
+                recall_global, f1_global, path_modelo_exportado, arquitectura,
+                num_parametros, timestamp_evaluacion)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (run_id, auc_global, json.dumps(auc_por_patologia), precision_global,
+             recall_global, f1_global, path_modelo_exportado, arquitectura,
+             num_parametros, _now()),
+        )
+        conn.commit()
+
+
+def get_evaluation(run_id: str) -> Optional[Dict]:
+    """Devuelve la evaluacion (HU-011 AC4: no recalcular)."""
+    with get_conn(readonly=True) as conn:
+        row = conn.execute(
+            "SELECT * FROM model_evaluations WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["auc_por_patologia"] = json.loads(d["auc_por_patologia"] or "{}")
+        return d
+
+
+# ----------------------------------------------------------------------
+# Fachada OO (clase MetricsRepository del diagrama de clases)
+# ----------------------------------------------------------------------
+class MetricsRepository:
+    """
+    Fachada OO de la persistencia, alineada con la clase `MetricsRepository` del
+    diagrama de clases. Delega en las funciones del modulo (ya testeadas). No
+    retiene conexion viva a proposito: cada operacion abre/cierra la suya, patron
+    robusto para WAL + acceso concurrente del panel.
+
+    Nota (HU-006 AC4): `guardar_ronda` SUBSUME las metricas locales en UNA
+    transaccion atomica; por eso no hay `guardar_metricas_locales` separado
+    (separarlo romperia la atomicidad).
+    """
+
+    def __init__(self) -> None:
+        init_db()
+
+    # --- escritura / ciclo de vida ---
+    def guardar_experimento(self, nombre: str, hiperparametros: Dict,
+                            presupuesto_epsilon: float, delta: float = 1e-5,
+                            run_id: Optional[str] = None) -> str:
+        return create_experiment(nombre, hiperparametros, presupuesto_epsilon,
+                                 delta, run_id)
+
+    def iniciar(self, run_id: str) -> None:
+        iniciar_experimento(run_id)
+
+    def finalizar(self, run_id: str) -> None:
+        finalizar_experimento(run_id)
+
+    def detener(self, run_id: str, motivo: str) -> None:
+        detener_experimento(run_id, motivo)
+
+    def guardar_noise_multiplier(self, run_id: str, nm: float) -> None:
+        set_noise_multiplier(run_id, nm)
+
+    def registrar_nodo(self, node_id: str, fingerprint_certificado: str) -> str:
+        return register_node(node_id, fingerprint_certificado)
+
+    def guardar_ronda(self, run_id: str, numero_ronda: int, *,
+                     auc_global: Optional[float], accuracy_global: Optional[float],
+                     loss_global: Optional[float],
+                     epsilon_acumulado: Optional[float],
+                     node_metrics: List[Dict]) -> None:
+        record_round(run_id, numero_ronda, auc_global, accuracy_global,
+                     loss_global, epsilon_acumulado, node_metrics)
+
+    def marcar_ronda_fallida(self, run_id: str, numero_ronda: int) -> None:
+        mark_round_failed(run_id, numero_ronda)
+
+    def actualizar_eval_ronda(self, run_id: str, numero_ronda: int,
+                              auc_global: Optional[float],
+                              accuracy_global: Optional[float]) -> None:
+        update_round_eval(run_id, numero_ronda, auc_global, accuracy_global)
+
+    def guardar_evaluacion(self, run_id: str, auc_global: float,
+                          auc_por_patologia: Dict[str, float],
+                          precision_global: float, recall_global: float,
+                          f1_global: float, path_modelo_exportado: str,
+                          arquitectura: str, num_parametros: int) -> None:
+        record_evaluation(run_id, auc_global, auc_por_patologia, precision_global,
+                          recall_global, f1_global, path_modelo_exportado,
+                          arquitectura, num_parametros)
+
+    # --- lectura (panel HU-007/008/009) ---
+    def obtener_experimento(self, run_id: str) -> Optional[Dict]:
+        return get_experiment(run_id)
+
+    def listar_experimentos(self) -> List[Dict]:
+        return list_experiments()
+
+    def listar_nodos(self) -> List[Dict]:
+        return list_nodes()
+
+    def obtener_rondas(self, run_id: str) -> List[Dict]:
+        return get_rounds(run_id)
+
+    def obtener_metricas_nodo(self, run_id: str) -> List[Dict]:
+        return get_node_metrics(run_id)
+
+    def obtener_evaluacion(self, run_id: str) -> Optional[Dict]:
+        return get_evaluation(run_id)
+
+    # --- HU-010 (Sprint 4, todavia no construido) ---
+    def exportar_historial(self, run_id: str) -> Path:
+        raise NotImplementedError(
+            "exportar_historial = HU-010 (Sprint 4): exporta un experimento a un "
+            ".db autocontenido. Aun no implementado."
+        )
+
+
+if __name__ == "__main__":
+    init_db()
+    print(f"Base inicializada en: {_db_path()}")

@@ -18,6 +18,7 @@ out += identity -> hay que parchar Bottleneck.forward de la misma forma.
 """
 import torch.nn as nn
 import torchvision.models as models
+from torchvision.models import ResNet18_Weights
 from torchvision.models.resnet import BasicBlock
 from opacus.validators import ModuleValidator
 
@@ -36,7 +37,7 @@ def _basic_block_forward(self, x):
     return out
 
 
-def build_model(num_classes: int = 14) -> nn.Module:
+def build_model(num_classes: int = 14, pretrained: bool = True) -> nn.Module:
     """Construye ResNet-18 adaptado para rayos X multi-label, compatible con Opacus.
 
     Cambios respecto al ResNet-18 original de torchvision:
@@ -45,9 +46,25 @@ def build_model(num_classes: int = 14) -> nn.Module:
     - BatchNorm -> GroupNorm (fix 1)
     - ReLU inplace -> False (fix 2)
     - BasicBlock.forward sin += (fix 3)
+
+    pretrained=True: inicializa con pesos ImageNet (palanca grande de AUC y clave
+    para que el modelo-DP no colapse). Los pesos preentrenados de conv1 (3 canales)
+    se promedian a 1 canal (el gris ~ promedio RGB). Los pesos del CONV sobreviven a
+    ModuleValidator.fix (que solo cambia las capas de norma BN->GN); las GroupNorm
+    arrancan en (1,0) y se afinan en el entrenamiento. En contenedor, los pesos
+    vienen pre-cacheados en la imagen (Dockerfile.client); no hay descarga en runtime.
     """
-    model = models.resnet18(weights=None)
-    model.conv1 = nn.Conv2d(1, 64, kernel_size=7, stride=2, padding=3, bias=False)
+    weights = ResNet18_Weights.IMAGENET1K_V1 if pretrained else None
+    model = models.resnet18(weights=weights)
+
+    if pretrained:
+        # conv1 RGB->gris: promediar los pesos preentrenados sobre el eje de canales.
+        w_gray = model.conv1.weight.data.mean(dim=1, keepdim=True)  # [64,3,7,7] -> [64,1,7,7]
+        model.conv1 = nn.Conv2d(1, 64, kernel_size=7, stride=2, padding=3, bias=False)
+        model.conv1.weight.data = w_gray
+    else:
+        model.conv1 = nn.Conv2d(1, 64, kernel_size=7, stride=2, padding=3, bias=False)
+
     model.fc = nn.Linear(model.fc.in_features, num_classes)
 
     model = ModuleValidator.fix(model)        # fix 1: BatchNorm -> GroupNorm

@@ -55,6 +55,15 @@ services:
       dockerfile: docker/Dockerfile.server
     environment:
       FL_ROUNDS: "${FL_ROUNDS:-2}"
+      TFG_DB_PATH: /app/outputs/tfg.db     # SQLite + artefactos en ~/tfg/outputs (host-visible)
+      TFG_CERTS_DIR: /app/certs            # NodeRegistry siembra el padron desde aca
+      TFG_MODELS_DIR: /app/outputs         # .npz del modelo final (lo lee el evaluador)
+    volumes:
+      - ../outputs:/app/outputs            # bind: SQLite + modelos visibles en el host (~/tfg/outputs)
+      - ../certs/ca.crt:/app/certs/ca.crt:ro       # solo certs publicos (no .key)
+      - ../certs/node_1.crt:/app/certs/node_1.crt:ro
+      - ../certs/node_2.crt:/app/certs/node_2.crt:ro
+      - ../certs/node_3.crt:/app/certs/node_3.crt:ro
     networks:
       - fl_net
     command: ["--rounds", "${FL_ROUNDS:-2}", "--min-clients", "3", "--port", "9092"]
@@ -133,9 +142,41 @@ services:
       - ../certs/node_3.crt:/etc/nginx/certs/node.crt:ro
       - ../certs/node_3.key:/etc/nginx/certs/node.key:ro
 
-# ---------- Volumen compartido para el lock de GPU ----------
+  # ======================= Evaluador (post-federacion, HU-011 / Acta de Baseline §2) =======================
+  # Usa la imagen del CLIENTE (tiene torch + dataset). NO arranca con `up` (profile tools).
+  # Corre a demanda DESPUES de la federacion:
+  #   docker compose -f docker/docker-compose.yml run --rm evaluator
+  evaluator:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.client
+    profiles: ["tools"]
+    environment:
+      TFG_DB_PATH: /app/outputs/tfg.db
+      TFG_MODELS_DIR: /app/outputs
+      GPU_LOCK_PATH: /tmp/gpu.lock
+      TFG_SEED: "${TFG_SEED:-42}"
+    volumes:
+      - ../data:/app/data:ro               # test set ChestX-ray14
+      - gpu_lock:/tmp
+      - ../outputs:/app/outputs            # bind: lee .npz, escribe .pth + .meta + persiste eval
+    networks:
+      - fl_net
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    entrypoint: ["python", "-m", "src.server.evaluator"]
+    restart: "no"
+
+# ---------- Volumenes persistentes ----------
+# La SQLite y los modelos van a ~/tfg/outputs (bind mount, host-visible). Solo queda
+# como volumen nombrado el lock de GPU (no necesita ser visible en el host).
 volumes:
-  gpu_lock:
+  gpu_lock:     # compartido para el filelock de GPU
 
 # ---------- Red interna del consorcio ----------
 networks:

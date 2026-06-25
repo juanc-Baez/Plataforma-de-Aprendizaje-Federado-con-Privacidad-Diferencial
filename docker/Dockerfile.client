@@ -32,6 +32,10 @@ RUN pip install --no-cache-dir \
         Pillow \
         pandas
 
+# Pre-cachear los pesos ImageNet de ResNet-18 (el build tiene internet; el runtime no).
+# build_model(pretrained=True) los levanta del cache offline.
+RUN python -c "import torchvision; torchvision.models.resnet18(weights='IMAGENET1K_V1')"
+
 # Codigo fuente
 COPY src/ src/
 
