@@ -159,6 +159,23 @@ services:
       - ../certs/node_3.crt:/etc/nginx/certs/node.crt:ro
       - ../certs/node_3.key:/etc/nginx/certs/node.key:ro
 
+  # ======================= Panel de operacion (OE3 + HU-012) =======================
+  # Streamlit. Monta outputs/ en RW: el operador escribe config/flags/usuarios. El
+  # agregador daemon pollea esos flags. Corre como root -> puede escribir la DB.
+  dashboard:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.dashboard
+    environment:
+      TFG_DB_PATH: /app/outputs/tfg.db
+    volumes:
+      - ../outputs:/app/outputs            # RW: SQLite + metas + resultado cruzada
+    ports:
+      - "8501:8501"
+    networks:
+      - fl_net
+    restart: "no"
+
   # ======================= Evaluador (post-federacion, HU-011 / Acta de Baseline §2) =======================
   # Usa la imagen del CLIENTE (tiene torch + dataset). NO arranca con `up` (profile tools).
   # Corre a demanda DESPUES de la federacion:

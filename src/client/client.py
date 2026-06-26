@@ -272,14 +272,31 @@ def main(node_id: str, server_host: str, server_port: int) -> None:
     # (node_X_proxy). Ese sidecar inicia mTLS presentando el certificado X.509 del
     # nodo al gateway del agregador, que lo valida contra la CA. La seguridad de
     # transporte vive en los proxies, no en Flower. Ver docker/nginx/node_proxy.conf.
-    client = FederatedClient(node_id)
+    client = FederatedClient(node_id)  # carga el shard una sola vez (no se reconstruye en reintentos)
     log.info("%s: conectando a %s:%d (gRPC interno -> sidecar mTLS).",
              node_id, server_host, server_port)
-    fl.client.start_client(
-        server_address=f"{server_host}:{server_port}",
-        client=client.to_client(),
-        insecure=True,
-    )
+    # Retry/backoff: en modo DAEMON el agregador levanta Flower on-demand (cuando el panel
+    # marca solicitar_inicio); hasta entonces nginx devuelve 502. Sin reintento los nodos
+    # moririan al arrancar. Espera al server con backoff hasta TFG_CONNECT_MAX_WAIT.
+    delay, total = 2.0, 0.0
+    max_wait = float(os.environ.get("TFG_CONNECT_MAX_WAIT", "1200"))
+    while True:
+        try:
+            fl.client.start_client(
+                server_address=f"{server_host}:{server_port}",
+                client=client.to_client(),
+                insecure=True,
+            )
+            return  # la federacion termino normalmente
+        except Exception as exc:
+            if total >= max_wait:
+                log.error("%s: no se pudo conectar tras %.0fs: %s", node_id, total, exc)
+                raise
+            log.warning("%s: agregador no disponible (%s); reintento en %.1fs (acumulado %.0fs).",
+                        node_id, type(exc).__name__, delay, total)
+            time.sleep(delay)
+            total += delay
+            delay = min(delay * 1.5, 20.0)
 
 
 if __name__ == "__main__":

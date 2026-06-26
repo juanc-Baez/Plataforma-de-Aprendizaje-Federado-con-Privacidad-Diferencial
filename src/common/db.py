@@ -48,6 +48,7 @@ ESTADO_CONFIGURADO         = "configurado"
 ESTADO_EN_CURSO            = "en_curso"
 ESTADO_COMPLETADO          = "completado"            # finalizado por rondas
 ESTADO_DETENIDO_PRIVACIDAD = "detenido_privacidad"   # presupuesto ε agotado
+ESTADO_DETENIDO_OPERADOR   = "detenido_operador"     # detenido desde el panel (HU-005)
 ESTADO_FALLIDO             = "fallido"
 
 # Estados de ronda (ROUNDS.estado / HU-006 AC4).
