@@ -119,7 +119,9 @@ class Aggregator(fl.server.strategy.FedAvg):
             if not self.noise_multiplier_persistido:
                 db.set_noise_multiplier(self.run_id, config.DP_SIGMA)
                 self.noise_multiplier_persistido = True
-            if epsilon_acumulado >= config.PRESUPUESTO_EPS:
+            # Tolerancia 1e-3: sigma se calibra para que eps llegue AL presupuesto en la
+            # ultima ronda; el accountant puede devolver 7.9998 por redondeo flotante.
+            if epsilon_acumulado >= config.PRESUPUESTO_EPS - 1e-3:
                 self.budget_exceeded = True
 
         # Nodos del padron que NO participaron esta ronda (HU-009 AC3, sin interpolar).

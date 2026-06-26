@@ -178,7 +178,7 @@ class FederatedClient(fl.client.NumPyClient):
 
             if dp_on:
                 # DP-SGD: PrivacyEngine (sigma fijo) + BatchMemoryManager (lote fisico chico).
-                model, optimizer, dp_loader = make_private(
+                model, optimizer, dp_loader, _pe = make_private(
                     model, optimizer, self.train_loader, sigma, max_grad_norm)
                 with BatchMemoryManager(data_loader=dp_loader,
                                         max_physical_batch_size=cfg.MAX_PHYS_BATCH,

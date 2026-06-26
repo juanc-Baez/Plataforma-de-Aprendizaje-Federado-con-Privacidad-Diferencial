@@ -120,10 +120,12 @@ def _resolver_run_id() -> str:
     rid = os.environ.get("TFG_RUN_ID")
     if rid:
         return rid
+    # El DP termina en 'detenido_privacidad' (presupuesto agotado), no 'completado'.
+    terminales = {db.ESTADO_COMPLETADO, db.ESTADO_DETENIDO_PRIVACIDAD}
     for e in db.list_experiments():            # ordenados por rowid DESC
-        if e["estado"] == db.ESTADO_COMPLETADO:
+        if e["estado"] in terminales:
             return e["run_id"]
-    raise SystemExit("No hay experimento 'completado' para evaluar. Corré la federación primero.")
+    raise SystemExit("No hay experimento terminal para evaluar. Corré la federación primero.")
 
 
 def _imprimir_resumen_acta(run_id: str, rep: Dict, seed: int, pth: Path, n_params: int) -> None:
@@ -148,6 +150,8 @@ def _imprimir_resumen_acta(run_id: str, rep: Dict, seed: int, pth: Path, n_param
 
 def main() -> None:
     seed = int(os.environ.get("TFG_SEED", "42"))
+    # Etiqueta de condicion para el nombre del artefacto (baseline_sinDP / federado_DP_eps8 / ...)
+    model_tag = os.environ.get("TFG_MODEL_TAG", "baseline_sinDP")
     set_seeds(seed)
     repo = MetricsRepository()
 
@@ -174,7 +178,7 @@ def main() -> None:
         rep = evaluator.evaluar_sobre_test()
 
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    pth = MODELS_DIR / f"modelo_baseline_sinDP_seed{seed}.pth"
+    pth = MODELS_DIR / f"modelo_{model_tag}_seed{seed}.pth"
     n_params = evaluator.exportar_pesos(pth)
     evaluator.persistir(run_id, rep, str(pth), n_params)
 
@@ -188,7 +192,7 @@ def main() -> None:
         "auc_por_patologia": rep["auc_per_pathology"],
         "positivos_por_patologia": rep["positives_per_pathology"],
     }
-    (MODELS_DIR / f"modelo_baseline_sinDP_seed{seed}.meta.json").write_text(
+    (MODELS_DIR / f"modelo_{model_tag}_seed{seed}.meta.json").write_text(
         json.dumps(meta, indent=2, ensure_ascii=False))
 
     _imprimir_resumen_acta(run_id, rep, seed, pth, n_params)
