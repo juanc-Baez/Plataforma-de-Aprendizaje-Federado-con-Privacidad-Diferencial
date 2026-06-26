@@ -44,6 +44,19 @@ x-node-proxy-base: &node-proxy-base
     - aggregator_proxy
   restart: "no"
 
+# Config de Privacidad Diferencial (Opacus). Defaults = OFF -> el baseline no cambia.
+# Para la corrida DP: exportar TFG_DP=1 y el resto antes de `docker compose up`.
+x-dp-env: &dp-env
+  TFG_DP: "${TFG_DP:-0}"
+  TFG_DP_SIGMA: "${TFG_DP_SIGMA:-0}"
+  TFG_BATCH_SIZE: "${TFG_BATCH_SIZE:-64}"
+  TFG_DP_HEAD_LR: "${TFG_DP_HEAD_LR:-0.05}"
+  TFG_DP_PARTIAL: "${TFG_DP_PARTIAL:-1}"
+  TFG_EPS_BUDGET: "${TFG_EPS_BUDGET:-8}"
+  TFG_MAX_GRAD_NORM: "${TFG_MAX_GRAD_NORM:-1.0}"
+  TFG_MAX_PHYS_BATCH: "${TFG_MAX_PHYS_BATCH:-8}"
+  TFG_DELTA: "${TFG_DELTA:-1e-5}"
+
 services:
 
   # ======================= Lado servidor =======================
@@ -54,6 +67,7 @@ services:
       context: ..
       dockerfile: docker/Dockerfile.server
     environment:
+      <<: *dp-env                          # config DP (sigma, budget, etc.) para fit_config + stop
       FL_ROUNDS: "${FL_ROUNDS:-2}"
       TFG_DB_PATH: /app/outputs/tfg.db     # SQLite + artefactos en ~/tfg/outputs (host-visible)
       TFG_CERTS_DIR: /app/certs            # NodeRegistry siembra el padron desde aca
@@ -89,6 +103,7 @@ services:
   node_1:
     <<: *client-base
     environment:
+      <<: *dp-env
       NODE_ID: node_1
       SERVER_HOST: node_1_proxy
       SERVER_PORT: "8080"
@@ -108,6 +123,7 @@ services:
   node_2:
     <<: *client-base
     environment:
+      <<: *dp-env
       NODE_ID: node_2
       SERVER_HOST: node_2_proxy
       SERVER_PORT: "8080"
@@ -127,6 +143,7 @@ services:
   node_3:
     <<: *client-base
     environment:
+      <<: *dp-env
       NODE_ID: node_3
       SERVER_HOST: node_3_proxy
       SERVER_PORT: "8080"

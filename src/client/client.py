@@ -40,6 +40,8 @@ from src.common.dataset import ChestXrayDataset, PATHOLOGIES
 from src.common.metrics import multilabel_report
 from src.common.model import build_model
 from src.common.seed import set_seeds, seed_worker
+from src.common.dp import make_private, cumulative_epsilon, steps_por_epoca, set_finetune_scope
+from opacus.utils.batch_memory_manager import BatchMemoryManager
 
 logging.basicConfig(
     level=logging.INFO,
@@ -137,10 +139,29 @@ class FederatedClient(fl.client.NumPyClient):
     ) -> Tuple[List[np.ndarray], int, Dict]:
         model = build_model(pretrained=False)   # los pesos llegan del agregador
         numpy_to_params(model, parameters)
-        lr = self._lr_for_round(config)
-        optimizer = torch.optim.Adam(model.parameters(), lr=lr)
         criterion = self._criterion()
-        use_amp = cfg.AMP and self.device.type == "cuda"
+
+        # DP: sigma lo manda el agregador (on_fit_config_fn) para que TODOS usen el mismo.
+        sigma = float(config.get("noise_multiplier", cfg.DP_SIGMA))
+        dp_on = cfg.DP_ENABLED and sigma > 0.0
+        max_grad_norm = float(config.get("max_grad_norm", cfg.MAX_GRAD_NORM))
+        delta = float(config.get("delta", cfg.TARGET_DELTA))
+        server_round = int(config.get("server_round", 1))
+
+        lr = self._lr_for_round(config)
+        if dp_on and cfg.DP_PARTIAL:
+            # DP transfer learning (Tramer & Boneh 2021): congela el backbone y entrena
+            # solo head+GN affine (d~17k). Imprescindible: DP full-model (11M) colapsa por
+            # el ruido ~sqrt(d). LR de cabeza ALTO (pocos params + ruido lo requieren).
+            set_finetune_scope(model)
+            lr = lr * (cfg.DP_HEAD_LR / cfg.LR)   # escala el cosine al LR de cabeza
+            optimizer = torch.optim.Adam(
+                [p for p in model.parameters() if p.requires_grad], lr=lr)
+        else:
+            optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+
+        # AMP se desactiva bajo DP: autocast + per-sample grads de Opacus es fragil.
+        use_amp = cfg.AMP and self.device.type == "cuda" and not dp_on
         scaler = amp.GradScaler(self.device.type, enabled=use_amp)
 
         log.info("%s: esperando lock de GPU...", self.node_id)
@@ -153,18 +174,41 @@ class FederatedClient(fl.client.NumPyClient):
             model.train()
             total_loss = 0.0
             n_batches  = 0
+            epsilon_local = None
 
-            for _ in range(cfg.LOCAL_EPOCHS):
-                for imgs, labels in self.train_loader:
-                    imgs, labels = imgs.to(self.device), labels.to(self.device)
-                    optimizer.zero_grad()
-                    with amp.autocast(self.device.type, enabled=use_amp):
-                        loss = criterion(model(imgs), labels)
-                    scaler.scale(loss).backward()
-                    scaler.step(optimizer)
-                    scaler.update()
-                    total_loss += loss.item()
-                    n_batches  += 1
+            if dp_on:
+                # DP-SGD: PrivacyEngine (sigma fijo) + BatchMemoryManager (lote fisico chico).
+                model, optimizer, dp_loader = make_private(
+                    model, optimizer, self.train_loader, sigma, max_grad_norm)
+                with BatchMemoryManager(data_loader=dp_loader,
+                                        max_physical_batch_size=cfg.MAX_PHYS_BATCH,
+                                        optimizer=optimizer) as safe_loader:
+                    for _ in range(cfg.LOCAL_EPOCHS):
+                        for imgs, labels in safe_loader:
+                            imgs, labels = imgs.to(self.device), labels.to(self.device)
+                            optimizer.zero_grad()
+                            loss = criterion(model(imgs), labels)
+                            loss.backward()
+                            optimizer.step()
+                            total_loss += loss.item()
+                            n_batches  += 1
+                # epsilon ACUMULADA del cliente (cuenta total = server_round * pasos/epoca).
+                n_train = len(self.train_loader.dataset)
+                total_steps = server_round * steps_por_epoca(n_train, cfg.BATCH_SIZE)
+                epsilon_local = cumulative_epsilon(
+                    sigma, cfg.BATCH_SIZE / n_train, total_steps, delta)
+            else:
+                for _ in range(cfg.LOCAL_EPOCHS):
+                    for imgs, labels in self.train_loader:
+                        imgs, labels = imgs.to(self.device), labels.to(self.device)
+                        optimizer.zero_grad()
+                        with amp.autocast(self.device.type, enabled=use_amp):
+                            loss = criterion(model(imgs), labels)
+                        scaler.scale(loss).backward()
+                        scaler.step(optimizer)
+                        scaler.update()
+                        total_loss += loss.item()
+                        n_batches  += 1
 
             avg_loss = total_loss / max(n_batches, 1)
             train_time = time.time() - t0
@@ -174,10 +218,14 @@ class FederatedClient(fl.client.NumPyClient):
             model.cpu()
             torch.cuda.empty_cache()
             # Acta §3: tiempo de entrenamiento y VRAM pico por nodo/ronda.
-            log.info("%s: fit OK | loss=%.4f | lr=%.2e | epochs=%d | batch=%d | t=%.1fs | VRAM_pico=%.2fGB",
-                     self.node_id, avg_loss, lr, cfg.LOCAL_EPOCHS, cfg.BATCH_SIZE, train_time, peak_vram)
+            log.info("%s: fit OK | loss=%.4f | lr=%.2e | epochs=%d | batch=%d | t=%.1fs | VRAM_pico=%.2fGB%s",
+                     self.node_id, avg_loss, lr, cfg.LOCAL_EPOCHS, cfg.BATCH_SIZE, train_time, peak_vram,
+                     f" | eps={epsilon_local:.3f}" if epsilon_local is not None else "")
 
-        return updated_params, len(self.train_loader.dataset), {"loss": avg_loss, "node_id": self.node_id}
+        metrics = {"loss": avg_loss, "node_id": self.node_id}
+        if epsilon_local is not None:
+            metrics["epsilon_local"] = float(epsilon_local)
+        return updated_params, len(self.train_loader.dataset), metrics
 
     # ------------------------------------------------------------------
     def evaluate(

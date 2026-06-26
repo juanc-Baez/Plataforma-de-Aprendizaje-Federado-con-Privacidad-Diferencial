@@ -78,6 +78,10 @@ class Aggregator(fl.server.strategy.FedAvg):
         self.registry = registry
         self.run_id = run_id
         self.latest_parameters = None  # modelo global final (para el ModelEvaluator)
+        # DP: tracking del presupuesto epsilon (lo reportan los clientes via metrics).
+        self.epsilon_acumulado = None
+        self.budget_exceeded = False
+        self.noise_multiplier_persistido = False
 
     def aggregate_fit(self, server_round, results, failures):
         if failures:
@@ -90,18 +94,33 @@ class Aggregator(fl.server.strategy.FedAvg):
         # Detalle por nodo (los que SI participaron en esta ronda).
         node_metrics: List[Dict] = []
         losses: List[Tuple[int, float]] = []
+        eps_locales: List[float] = []
         for client_proxy, fit_res in results:
             m = fit_res.metrics or {}
             node_id = str(m.get("node_id", client_proxy.cid))
             self.registry.ensure_registered(node_id)  # defensa FK
             loss_local = float(m["loss"]) if "loss" in m else None
+            eps_local = float(m["epsilon_local"]) if "epsilon_local" in m else None
             num = int(fit_res.num_examples)
             node_metrics.append({
                 "node_id": node_id, "loss_local": loss_local,
+                "epsilon_local": eps_local,
                 "num_samples": num, "participated": 1,
             })
             if loss_local is not None:
                 losses.append((num, loss_local))
+            if eps_local is not None:
+                eps_locales.append(eps_local)
+
+        # epsilon del SISTEMA = max sobre clientes (garantia por-muestra peor caso).
+        epsilon_acumulado = max(eps_locales) if eps_locales else None
+        if epsilon_acumulado is not None:
+            self.epsilon_acumulado = epsilon_acumulado
+            if not self.noise_multiplier_persistido:
+                db.set_noise_multiplier(self.run_id, config.DP_SIGMA)
+                self.noise_multiplier_persistido = True
+            if epsilon_acumulado >= config.PRESUPUESTO_EPS:
+                self.budget_exceeded = True
 
         # Nodos del padron que NO participaron esta ronda (HU-009 AC3, sin interpolar).
         presentes = {nm["node_id"] for nm in node_metrics}
@@ -117,12 +136,13 @@ class Aggregator(fl.server.strategy.FedAvg):
             self.repo.guardar_ronda(
                 self.run_id, server_round,
                 auc_global=None, accuracy_global=None,
-                loss_global=loss_global, epsilon_acumulado=None,
+                loss_global=loss_global, epsilon_acumulado=epsilon_acumulado,
                 node_metrics=node_metrics,
             )
-            log.info("Ronda %d persistida | loss_global=%s | nodos=%d",
+            log.info("Ronda %d persistida | loss_global=%s | eps=%s | nodos=%d",
                      server_round,
                      f"{loss_global:.4f}" if loss_global is not None else "n/a",
+                     f"{epsilon_acumulado:.3f}" if epsilon_acumulado is not None else "n/a",
                      len(node_metrics))
         except Exception as exc:  # HU-006 AC4: rollback ya ocurrio; marcar fallida
             log.error("Ronda %d: fallo de persistencia (%s). Marcando fallida.",
@@ -149,7 +169,13 @@ def build_strategy(repo: MetricsRepository, registry: NodeRegistry,
                    run_id: str, min_clients: int, total_rounds: int) -> fl.server.strategy.Strategy:
     def fit_config(server_round: int) -> Dict:
         # Manda la ronda + el total al cliente para su schedule de LR (cosine decay).
-        return {"server_round": server_round, "total_rounds": total_rounds}
+        c = {"server_round": server_round, "total_rounds": total_rounds}
+        if config.DP_ENABLED:
+            # sigma FIJO para que TODOS los clientes usen el mismo (accounting coherente).
+            c.update({"noise_multiplier": config.DP_SIGMA,
+                      "max_grad_norm": config.MAX_GRAD_NORM,
+                      "delta": config.TARGET_DELTA})
+        return c
 
     return Aggregator(
         repo=repo, registry=registry, run_id=run_id,
@@ -172,12 +198,18 @@ def _resolver_experimento(repo: MetricsRepository, rounds_cli: int) -> Tuple[str
     """
     exp = db.get_latest_configured()
     if exp is None:
+        hp = {"num_rounds": rounds_cli, **config.training_hyperparams()}
+        nombre = "Federado FedAvg (autogenerado)"
+        budget = 10.0
+        if config.DP_ENABLED:
+            hp.update(config.dp_hyperparams())
+            nombre = "Federado FedAvg + DP (autogenerado)"
+            budget = config.PRESUPUESTO_EPS
         run_id = repo.guardar_experimento(
-            nombre="Federado FedAvg (autogenerado)",
-            hiperparametros={"num_rounds": rounds_cli, **config.training_hyperparams()},
-            presupuesto_epsilon=10.0,
+            nombre=nombre, hiperparametros=hp, presupuesto_epsilon=budget,
         )
-        log.info("Sin experimento configurado; creado '%s' por defecto.", run_id)
+        log.info("Sin experimento configurado; creado '%s' por defecto%s.", run_id,
+                 " (DP)" if config.DP_ENABLED else "")
         exp = repo.obtener_experimento(run_id)
     run_id = exp["run_id"]
     rounds = int(exp["hiperparametros"].get("num_rounds", rounds_cli))
@@ -215,9 +247,16 @@ def main(rounds: int, min_clients: int, host: str, port: int) -> None:
         raise
 
     _guardar_modelo_final(strategy, run_id)
-    db.finalizar_experimento(run_id)
-    log.info("Federacion completada en %d rondas. Experimento '%s' -> completado.",
-             rounds, run_id)
+    if getattr(strategy, "budget_exceeded", False):
+        eps = strategy.epsilon_acumulado
+        motivo = f"presupuesto epsilon agotado (eps={eps:.3f} >= {config.PRESUPUESTO_EPS})"
+        db.detener_experimento(run_id, motivo, estado=db.ESTADO_DETENIDO_PRIVACIDAD)
+        log.info("Federacion detenida por presupuesto epsilon (eps=%.3f >= %.1f). "
+                 "Experimento '%s' -> detenido_privacidad.", eps, config.PRESUPUESTO_EPS, run_id)
+    else:
+        db.finalizar_experimento(run_id)
+        log.info("Federacion completada en %d rondas. Experimento '%s' -> completado.",
+                 rounds, run_id)
 
 
 def _guardar_modelo_final(strategy, run_id: str) -> None:
