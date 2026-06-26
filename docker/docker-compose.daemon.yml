@@ -1,0 +1,11 @@
+# Override para el MODO DAEMON (patron reactivo, Fase 6).
+#
+# Uso:
+#   docker compose -f docker/docker-compose.yml -f docker/docker-compose.daemon.yml up --build
+#
+# El agregador NO corre las rondas al arrancar: entra en loop esperando que el panel
+# (servicio dashboard, :8501) marque solicitar_inicio en un experimento configurado.
+# Los nodos reintentan la conexion con backoff hasta que el agregador levanta Flower.
+services:
+  aggregator:
+    command: ["--min-clients", "3", "--port", "9092", "--daemon", "--poll", "3"]
