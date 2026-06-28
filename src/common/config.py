@@ -36,6 +36,25 @@ POS_WEIGHT_CAP = _f("TFG_POS_WEIGHT_CAP", 10.0)  # tope de n_neg/n_pos por clase
 NUM_WORKERS    = _i("TFG_NUM_WORKERS", 0)        # 0 OBLIGATORIO en el cliente: gRPC NO es fork-safe; workers que forkean con gRPC activo abortan (SIGABRT).
 PIN_MEMORY     = _b("TFG_PIN_MEMORY", False)     # off: menos RAM fijada (el lock de GPU serializa, el overlap no aporta)
 
+# --- Privacidad diferencial (Opacus). OFF por default -> el baseline no cambia. ---
+DP_ENABLED       = _b("TFG_DP", False)              # activa DP-SGD en el cliente
+DP_SIGMA         = _f("TFG_DP_SIGMA", 0.0)          # noise_multiplier FIJO (lo calcula scripts/compute_sigma.py); 0 = sin ruido
+MAX_GRAD_NORM    = _f("TFG_MAX_GRAD_NORM", 1.0)     # clipping C por-muestra
+TARGET_DELTA     = _f("TFG_DELTA", 1e-5)            # delta del accountant
+PRESUPUESTO_EPS  = _f("TFG_EPS_BUDGET", 8.0)        # presupuesto epsilon (<=10, OG); stop al alcanzarlo
+MAX_PHYS_BATCH   = _i("TFG_MAX_PHYS_BATCH", 8)      # lote fisico de BatchMemoryManager (cabe en VRAM)
+DP_PARTIAL       = _b("TFG_DP_PARTIAL", True)       # DP transfer learning: congela backbone, entrena solo head+GN (Tramer 2021). Imprescindible: full-model DP colapsa por ruido ~sqrt(d)
+DP_HEAD_LR       = _f("TFG_DP_HEAD_LR", 5e-2)       # LR alto para la cabeza bajo DP (pocos params + ruido -> necesita LR mayor)
+
+
+def dp_hyperparams() -> dict:
+    """Lo que el agregador registra de la config DP (cuando DP_ENABLED)."""
+    return {
+        "dp_enabled": DP_ENABLED, "noise_multiplier": DP_SIGMA,
+        "max_grad_norm": MAX_GRAD_NORM, "delta": TARGET_DELTA,
+        "presupuesto_epsilon": PRESUPUESTO_EPS, "max_physical_batch": MAX_PHYS_BATCH,
+    }
+
 
 def training_hyperparams() -> dict:
     """Lo que el agregador registra en experiments.hiperparametros (JSON)."""

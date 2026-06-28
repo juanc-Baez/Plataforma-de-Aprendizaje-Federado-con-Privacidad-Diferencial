@@ -48,6 +48,7 @@ ESTADO_CONFIGURADO         = "configurado"
 ESTADO_EN_CURSO            = "en_curso"
 ESTADO_COMPLETADO          = "completado"            # finalizado por rondas
 ESTADO_DETENIDO_PRIVACIDAD = "detenido_privacidad"   # presupuesto ε agotado
+ESTADO_DETENIDO_OPERADOR   = "detenido_operador"     # detenido desde el panel (HU-005)
 ESTADO_FALLIDO             = "fallido"
 
 # Estados de ronda (ROUNDS.estado / HU-006 AC4).
@@ -113,7 +114,11 @@ CREATE TABLE IF NOT EXISTS experiments (
     estado              TEXT NOT NULL DEFAULT 'configurado',
     motivo_finalizacion TEXT,
     fecha_inicio        TEXT,
-    fecha_fin           TEXT
+    fecha_fin           TEXT,
+    -- Flags de control (patron reactivo): el panel-operador los escribe, el agregador
+    -- daemon los pollea. solicitar_inicio: arrancar la corrida; solicitar_detencion: cortarla.
+    solicitar_inicio    INTEGER NOT NULL DEFAULT 0,
+    solicitar_detencion INTEGER NOT NULL DEFAULT 0
 );
 
 -- NODES: registro GLOBAL del consorcio (HU-002). node_id PK = control de duplicados.
@@ -168,13 +173,39 @@ CREATE TABLE IF NOT EXISTS model_evaluations (
     timestamp_evaluacion   TEXT NOT NULL,
     FOREIGN KEY (run_id) REFERENCES experiments(run_id) ON DELETE CASCADE
 );
+
+-- USERS: autenticacion del panel de operacion (HU-012). Roles: operador (acciones)
+-- y auditor (solo lectura). password_hash = bcrypt. Bloqueo a los 5 intentos fallidos.
+CREATE TABLE IF NOT EXISTS users (
+    username            TEXT PRIMARY KEY,
+    password_hash       TEXT NOT NULL,
+    rol                 TEXT NOT NULL CHECK (rol IN ('operador', 'auditor')),
+    must_change         INTEGER NOT NULL DEFAULT 1,   -- fuerza cambio en el primer login
+    failed_attempts     INTEGER NOT NULL DEFAULT 0,
+    locked              INTEGER NOT NULL DEFAULT 0,
+    password_changed_at TEXT,
+    created_at          TEXT NOT NULL DEFAULT (datetime('now'))
+);
 """
+
+# Migraciones aditivas para bases YA creadas (CREATE TABLE IF NOT EXISTS no altera una
+# tabla existente). Cada ALTER es idempotente: si la columna ya existe, SQLite lanza
+# OperationalError y se ignora.
+_MIGRACIONES = [
+    "ALTER TABLE experiments ADD COLUMN solicitar_inicio INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE experiments ADD COLUMN solicitar_detencion INTEGER NOT NULL DEFAULT 0",
+]
 
 
 def init_db() -> None:
-    """Crea el esquema si no existe. Idempotente."""
+    """Crea el esquema si no existe + aplica migraciones aditivas. Idempotente."""
     with get_conn() as conn:
         conn.executescript(_SCHEMA)
+        for sql in _MIGRACIONES:
+            try:
+                conn.execute(sql)
+            except sqlite3.OperationalError:
+                pass  # la columna ya existe
         conn.commit()
 
 
@@ -184,7 +215,7 @@ def init_db() -> None:
 def create_experiment(
     nombre: str,
     hiperparametros: Dict,
-    presupuesto_epsilon: float,
+    presupuesto_epsilon: Optional[float],
     delta: float = 1e-5,
     run_id: Optional[str] = None,
 ) -> str:
@@ -192,8 +223,9 @@ def create_experiment(
     Persiste una configuracion (HU-001 AC4) en estado 'configurado'. El CHECK
     rechaza ε>10 a nivel de base (HU-001 AC3). `hiperparametros` se guarda como
     JSON (num_rounds, learning_rate, batch_size, ...). Devuelve el run_id.
+    Si presupuesto_epsilon es None, el entrenamiento corre sin DP.
     """
-    if presupuesto_epsilon > EPSILON_MAX:
+    if presupuesto_epsilon is not None and presupuesto_epsilon > EPSILON_MAX:
         raise ValueError(
             f"presupuesto_epsilon={presupuesto_epsilon} excede ε≤{EPSILON_MAX}."
         )
@@ -285,6 +317,124 @@ def get_latest_configured() -> Optional[Dict]:
         d = dict(row)
         d["hiperparametros"] = json.loads(d["hiperparametros"] or "{}")
         return d
+
+
+# ----------------------------------------------------------------------
+# CONTROL REACTIVO — flags que el panel escribe y el agregador daemon pollea
+# ----------------------------------------------------------------------
+def solicitar_inicio(run_id: str) -> None:
+    """El panel (HU-004) pide arrancar la corrida: marca el flag. NO ejecuta nada."""
+    with get_conn() as conn:
+        conn.execute("UPDATE experiments SET solicitar_inicio = 1 WHERE run_id = ?", (run_id,))
+        conn.commit()
+
+
+def solicitar_detencion(run_id: str) -> None:
+    """El panel (HU-005) pide cortar la corrida en curso: marca el flag."""
+    with get_conn() as conn:
+        conn.execute("UPDATE experiments SET solicitar_detencion = 1 WHERE run_id = ?", (run_id,))
+        conn.commit()
+
+
+def consumir_inicio(run_id: str) -> bool:
+    """El agregador consume el flag de inicio de forma ATOMICA (evita doble disparo).
+    Devuelve True si este llamado fue el que tomo la orden (rowcount==1)."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE experiments SET solicitar_inicio = 0 "
+            "WHERE run_id = ? AND solicitar_inicio = 1", (run_id,))
+        conn.commit()
+        return cur.rowcount == 1
+
+
+def debe_detener(run_id: str) -> bool:
+    """¿El operador pidio detener? Lo consulta el agregador entre rondas (configure_fit)."""
+    with get_conn(readonly=True) as conn:
+        row = conn.execute(
+            "SELECT solicitar_detencion FROM experiments WHERE run_id = ?", (run_id,)).fetchone()
+        return bool(row and row["solicitar_detencion"])
+
+
+def get_pending_start() -> Optional[Dict]:
+    """El experimento 'configurado' mas reciente con solicitar_inicio=1 (lo pollea el daemon)."""
+    with get_conn(readonly=True) as conn:
+        row = conn.execute(
+            "SELECT * FROM experiments WHERE estado = ? AND solicitar_inicio = 1 "
+            "ORDER BY rowid DESC LIMIT 1", (ESTADO_CONFIGURADO,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["hiperparametros"] = json.loads(d["hiperparametros"] or "{}")
+        return d
+
+
+# ----------------------------------------------------------------------
+# USERS — autenticacion del panel (HU-012)
+# ----------------------------------------------------------------------
+MAX_FAILED_ATTEMPTS = 5  # bloqueo de la cuenta a los 5 intentos fallidos
+
+
+def crear_usuario(username: str, password_hash: str, rol: str,
+                  must_change: bool = True) -> None:
+    """Alta de usuario del panel. rol in ('operador','auditor')."""
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO users (username, password_hash, rol, must_change) "
+            "VALUES (?, ?, ?, ?)",
+            (username, password_hash, rol, 1 if must_change else 0))
+        conn.commit()
+
+
+def get_usuario(username: str) -> Optional[Dict]:
+    with get_conn(readonly=True) as conn:
+        row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
+        return dict(row) if row else None
+
+
+def contar_usuarios() -> int:
+    with get_conn(readonly=True) as conn:
+        return conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+
+
+def actualizar_password(username: str, password_hash: str) -> None:
+    """Cambia la contraseña: limpia must_change y registra el cambio (HU-012)."""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE users SET password_hash = ?, must_change = 0, "
+            "password_changed_at = ? WHERE username = ?",
+            (password_hash, _now(), username))
+        conn.commit()
+
+
+def incrementar_intentos(username: str) -> int:
+    """+1 intento fallido; bloquea al llegar a MAX_FAILED_ATTEMPTS. Devuelve el conteo."""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE users SET failed_attempts = failed_attempts + 1 WHERE username = ?",
+            (username,))
+        row = conn.execute(
+            "SELECT failed_attempts FROM users WHERE username = ?", (username,)).fetchone()
+        n = row["failed_attempts"] if row else 0
+        if n >= MAX_FAILED_ATTEMPTS:
+            conn.execute("UPDATE users SET locked = 1 WHERE username = ?", (username,))
+        conn.commit()
+        return n
+
+
+def resetear_intentos(username: str) -> None:
+    """Login exitoso: limpia el contador de intentos fallidos."""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE users SET failed_attempts = 0 WHERE username = ?", (username,))
+        conn.commit()
+
+
+def desbloquear_usuario(username: str) -> None:
+    """Desbloqueo manual (otro operador): limpia locked + intentos."""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE users SET locked = 0, failed_attempts = 0 WHERE username = ?", (username,))
+        conn.commit()
 
 
 # ----------------------------------------------------------------------

@@ -28,6 +28,7 @@ Uso (dentro del contenedor o directo):
 import argparse
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -78,8 +79,40 @@ class Aggregator(fl.server.strategy.FedAvg):
         self.registry = registry
         self.run_id = run_id
         self.latest_parameters = None  # modelo global final (para el ModelEvaluator)
+        # DP: tracking del presupuesto epsilon (lo reportan los clientes via metrics).
+        self.epsilon_acumulado = None
+        self.budget_exceeded = False
+        self.noise_multiplier_persistido = False
+        self._stop_reason = None   # 'presupuesto' (ε) | 'operador' (panel) — unifican el corte
+
+    def _debe_cortar(self) -> bool:
+        """Corte de la federacion: presupuesto ε agotado (DP) O detencion del operador
+        (panel, HU-005). Las DOS causas convergen aca (no hay plomeria nueva)."""
+        if self.budget_exceeded:
+            self._stop_reason = self._stop_reason or "presupuesto"
+            return True
+        if db.debe_detener(self.run_id):
+            self._stop_reason = self._stop_reason or "operador"
+            return True
+        return False
+
+    def configure_fit(self, server_round, parameters, client_manager):
+        # Si hay que cortar, no se entrega trabajo a los clientes -> Flower no entrena
+        # esa ronda (halt real, mid-run). Sirve para el corte por ε y por operador.
+        if self._debe_cortar():
+            log.info("Ronda %d: corte por %s -> sin entrenamiento.", server_round, self._stop_reason)
+            return []
+        return super().configure_fit(server_round, parameters, client_manager)
+
+    def configure_evaluate(self, server_round, parameters, client_manager):
+        if self._debe_cortar():
+            return []
+        return super().configure_evaluate(server_round, parameters, client_manager)
 
     def aggregate_fit(self, server_round, results, failures):
+        if not results and self._stop_reason:
+            # Ronda no-op tras el corte (configure_fit devolvio []): no persistir vacia.
+            return None
         if failures:
             log.warning("Ronda %d: %d clientes fallaron.", server_round, len(failures))
         log.info("Ronda %d: agregando pesos de %d clientes.", server_round, len(results))
@@ -90,18 +123,37 @@ class Aggregator(fl.server.strategy.FedAvg):
         # Detalle por nodo (los que SI participaron en esta ronda).
         node_metrics: List[Dict] = []
         losses: List[Tuple[int, float]] = []
+        eps_locales: List[float] = []
         for client_proxy, fit_res in results:
             m = fit_res.metrics or {}
             node_id = str(m.get("node_id", client_proxy.cid))
             self.registry.ensure_registered(node_id)  # defensa FK
             loss_local = float(m["loss"]) if "loss" in m else None
+            eps_local = float(m["epsilon_local"]) if "epsilon_local" in m else None
             num = int(fit_res.num_examples)
             node_metrics.append({
                 "node_id": node_id, "loss_local": loss_local,
+                "epsilon_local": eps_local,
                 "num_samples": num, "participated": 1,
             })
             if loss_local is not None:
                 losses.append((num, loss_local))
+            if eps_local is not None:
+                eps_locales.append(eps_local)
+
+        # epsilon del SISTEMA = max sobre clientes (garantia por-muestra peor caso).
+        epsilon_acumulado = max(eps_locales) if eps_locales else None
+        if epsilon_acumulado is not None:
+            self.epsilon_acumulado = epsilon_acumulado
+            if not self.noise_multiplier_persistido:
+                db.set_noise_multiplier(self.run_id, config.DP_SIGMA)
+                self.noise_multiplier_persistido = True
+            # Tolerancia 0.05: sigma se calibra para que eps llegue AL presupuesto en la
+            # ultima ronda, pero el accountant queda marginalmente por debajo del objetivo
+            # (p.ej. 7.996) por el redondeo del tamano de shard (n_train = n - int(0.1n)).
+            # Se considera el presupuesto alcanzado dentro de esa tolerancia (eps <= budget).
+            if epsilon_acumulado >= config.PRESUPUESTO_EPS - 0.05:
+                self.budget_exceeded = True
 
         # Nodos del padron que NO participaron esta ronda (HU-009 AC3, sin interpolar).
         presentes = {nm["node_id"] for nm in node_metrics}
@@ -117,12 +169,13 @@ class Aggregator(fl.server.strategy.FedAvg):
             self.repo.guardar_ronda(
                 self.run_id, server_round,
                 auc_global=None, accuracy_global=None,
-                loss_global=loss_global, epsilon_acumulado=None,
+                loss_global=loss_global, epsilon_acumulado=epsilon_acumulado,
                 node_metrics=node_metrics,
             )
-            log.info("Ronda %d persistida | loss_global=%s | nodos=%d",
+            log.info("Ronda %d persistida | loss_global=%s | eps=%s | nodos=%d",
                      server_round,
                      f"{loss_global:.4f}" if loss_global is not None else "n/a",
+                     f"{epsilon_acumulado:.3f}" if epsilon_acumulado is not None else "n/a",
                      len(node_metrics))
         except Exception as exc:  # HU-006 AC4: rollback ya ocurrio; marcar fallida
             log.error("Ronda %d: fallo de persistencia (%s). Marcando fallida.",
@@ -149,7 +202,13 @@ def build_strategy(repo: MetricsRepository, registry: NodeRegistry,
                    run_id: str, min_clients: int, total_rounds: int) -> fl.server.strategy.Strategy:
     def fit_config(server_round: int) -> Dict:
         # Manda la ronda + el total al cliente para su schedule de LR (cosine decay).
-        return {"server_round": server_round, "total_rounds": total_rounds}
+        c = {"server_round": server_round, "total_rounds": total_rounds}
+        if config.DP_ENABLED:
+            # sigma FIJO para que TODOS los clientes usen el mismo (accounting coherente).
+            c.update({"noise_multiplier": config.DP_SIGMA,
+                      "max_grad_norm": config.MAX_GRAD_NORM,
+                      "delta": config.TARGET_DELTA})
+        return c
 
     return Aggregator(
         repo=repo, registry=registry, run_id=run_id,
@@ -172,24 +231,26 @@ def _resolver_experimento(repo: MetricsRepository, rounds_cli: int) -> Tuple[str
     """
     exp = db.get_latest_configured()
     if exp is None:
+        hp = {"num_rounds": rounds_cli, **config.training_hyperparams()}
+        nombre = "Federado FedAvg (autogenerado)"
+        budget = 10.0
+        if config.DP_ENABLED:
+            hp.update(config.dp_hyperparams())
+            nombre = "Federado FedAvg + DP (autogenerado)"
+            budget = config.PRESUPUESTO_EPS
         run_id = repo.guardar_experimento(
-            nombre="Federado FedAvg (autogenerado)",
-            hiperparametros={"num_rounds": rounds_cli, **config.training_hyperparams()},
-            presupuesto_epsilon=10.0,
+            nombre=nombre, hiperparametros=hp, presupuesto_epsilon=budget,
         )
-        log.info("Sin experimento configurado; creado '%s' por defecto.", run_id)
+        log.info("Sin experimento configurado; creado '%s' por defecto%s.", run_id,
+                 " (DP)" if config.DP_ENABLED else "")
         exp = repo.obtener_experimento(run_id)
     run_id = exp["run_id"]
     rounds = int(exp["hiperparametros"].get("num_rounds", rounds_cli))
     return run_id, rounds
 
 
-def main(rounds: int, min_clients: int, host: str, port: int) -> None:
-    repo = MetricsRepository()  # init_db() idempotente
-
-    run_id, rounds = _resolver_experimento(repo, rounds)
-
-    # NodeRegistry: sembrar el padron del consorcio desde los certs (HU-002 parcial).
+def _seed_registry(repo: MetricsRepository) -> NodeRegistry:
+    """Siembra el padron del consorcio desde los certs (HU-002 parcial). Una sola vez."""
     registry = NodeRegistry(repo)
     certs_dir = Path(os.environ.get("TFG_CERTS_DIR", "/app/certs"))
     if certs_dir.exists():
@@ -197,11 +258,15 @@ def main(rounds: int, min_clients: int, host: str, port: int) -> None:
         log.info("NodeRegistry: %d nodos en el padron (desde %s).", n, certs_dir)
     else:
         log.warning("Certs no encontrados en %s; los nodos se registran lazy.", certs_dir)
+    return registry
 
+
+def _correr_experimento(repo: MetricsRepository, registry: NodeRegistry, run_id: str,
+                        rounds: int, min_clients: int, host: str, port: int) -> None:
+    """Corre UNA federacion completa para run_id. Compartido por one-shot y daemon."""
     db.iniciar_experimento(run_id)
     log.info("Experimento '%s' -> en_curso | rondas=%d | min_clientes=%d | gRPC %s:%d",
              run_id, rounds, min_clients, host, port)
-
     strategy = build_strategy(repo, registry, run_id, min_clients, rounds)
     try:
         fl.server.start_server(
@@ -212,12 +277,50 @@ def main(rounds: int, min_clients: int, host: str, port: int) -> None:
     except Exception as exc:
         log.error("Federacion abortada: %s", exc)
         db.detener_experimento(run_id, f"error: {exc}", estado=db.ESTADO_FALLIDO)
-        raise
+        return
 
     _guardar_modelo_final(strategy, run_id)
-    db.finalizar_experimento(run_id)
-    log.info("Federacion completada en %d rondas. Experimento '%s' -> completado.",
-             rounds, run_id)
+    reason = getattr(strategy, "_stop_reason", None)
+    if reason == "operador":
+        db.detener_experimento(run_id, "detenido por el operador desde el panel",
+                               estado=db.ESTADO_DETENIDO_OPERADOR)
+        log.info("Experimento '%s' -> detenido_operador (corte desde el panel).", run_id)
+    elif getattr(strategy, "budget_exceeded", False):
+        eps = strategy.epsilon_acumulado
+        motivo = f"presupuesto epsilon agotado (eps={eps:.3f} ~ budget {config.PRESUPUESTO_EPS})"
+        db.detener_experimento(run_id, motivo, estado=db.ESTADO_DETENIDO_PRIVACIDAD)
+        log.info("Experimento '%s' -> detenido_privacidad (eps=%.3f).", run_id, eps)
+    else:
+        db.finalizar_experimento(run_id)
+        log.info("Federacion completada en %d rondas. Experimento '%s' -> completado.",
+                 rounds, run_id)
+
+
+def main(rounds: int, min_clients: int, host: str, port: int,
+         daemon: bool = False, poll: float = 3.0) -> None:
+    repo = MetricsRepository()  # init_db() idempotente
+    registry = _seed_registry(repo)
+
+    if not daemon:
+        # Modo one-shot (CLI / corridas directas baseline/DP): resuelve o crea y corre una vez.
+        run_id, rounds = _resolver_experimento(repo, rounds)
+        _correr_experimento(repo, registry, run_id, rounds, min_clients, host, port)
+        return
+
+    # Modo DAEMON (patron reactivo, HU-004): espera que el panel marque solicitar_inicio=1.
+    log.info("Agregador en MODO DAEMON: esperando ordenes de inicio del panel (poll=%.1fs).", poll)
+    while True:
+        exp = db.get_pending_start()
+        if exp is None:
+            time.sleep(poll)
+            continue
+        run_id = exp["run_id"]
+        if not db.consumir_inicio(run_id):
+            continue  # otro proceso tomo la orden (consumo atomico, sin doble disparo)
+        rounds_exp = int(exp["hiperparametros"].get("num_rounds", rounds))
+        log.info("Orden de inicio recibida: run_id='%s' | rondas=%d.", run_id, rounds_exp)
+        _correr_experimento(repo, registry, run_id, rounds_exp, min_clients, host, port)
+        log.info("Experimento '%s' finalizado. Volviendo a esperar ordenes.", run_id)
 
 
 def _guardar_modelo_final(strategy, run_id: str) -> None:
@@ -244,5 +347,7 @@ if __name__ == "__main__":
     parser.add_argument("--min-clients", type=int, default=3,          help="Minimo de nodos requeridos")
     parser.add_argument("--host",        type=str, default="0.0.0.0",  help="Interfaz de escucha")
     parser.add_argument("--port",        type=int, default=9092,       help="Puerto gRPC interno")
+    parser.add_argument("--daemon",      action="store_true",          help="Modo reactivo: espera ordenes del panel (solicitar_inicio)")
+    parser.add_argument("--poll",        type=float, default=3.0,      help="Intervalo de polleo del daemon (s)")
     args = parser.parse_args()
-    main(args.rounds, args.min_clients, args.host, args.port)
+    main(args.rounds, args.min_clients, args.host, args.port, args.daemon, args.poll)
