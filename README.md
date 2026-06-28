@@ -58,28 +58,48 @@ cryptography 46 (PKI X.509) · streamlit 1.58 + bcrypt (panel) · SQLite. Versio
 
 ## Cómo correr
 
-Requisitos: WSL2 + Docker Engine + NVIDIA Container Toolkit (GPU). Dataset en `data/` y PKI en `certs/`
-(generada con `scripts/gen_certs.sh`).
+### Requisitos
+- **Sistema:** WSL2 (Windows) o Ubuntu 22.04+ (Linux)
+- **Docker Engine** + NVIDIA Container Toolkit (GPU requerida; se verificará al ejecutar)
+- **OpenSSL** (para generar certificados)
+
+### Primer arranque — Preparación (una sola vez)
 
 ```bash
-# 1) Federación directa (one-shot). Baseline sin DP:
+# 1) Generar PKI mTLS — crea certs/ (excluido de git, NO compartir .key)
+bash scripts/gen_certs.sh
+
+# 2) Descargar dataset (NIH ChestX-ray14, 112k imágenes)
+#    Desde Kaggle: https://www.kaggle.com/datasets/khanfashee/nih-chest-x-ray-14-224x224-resized
+#    Guardar en data/images-224/ . Particionar:
+python scripts/partition.py
+#    Genera data/manifest.json (versionado en git)
+```
+
+### Ejecución
+
+```bash
+# A. Federación directa — Baseline sin DP (test OE4 línea base)
+cd ~/tfg
 FL_ROUNDS=30 docker compose -f docker/docker-compose.yml up --build --abort-on-container-exit
 
-# 1b) Federación con privacidad diferencial (ε≤8):
+# B. Federación con privacidad diferencial (test OE4 con DP, ε≤8)
+cd ~/tfg
 FL_ROUNDS=30 TFG_DP=1 TFG_DP_SIGMA=1.2259 TFG_BATCH_SIZE=256 TFG_DP_HEAD_LR=0.05 TFG_EPS_BUDGET=8 \
   docker compose -f docker/docker-compose.yml up --build --abort-on-container-exit
-#   (σ se calcula con scripts/compute_sigma.py)
+# Nota: σ se calcula con scripts/compute_sigma.py según el tamaño real del shard
 
-# 2) Evaluar el modelo final sobre el test global:
-docker compose -f docker/docker-compose.yml run --rm \
-  -e TFG_RUN_ID=<run_id> -e TFG_MODEL_TAG=federado_DP_eps8 evaluator
+# C. Evaluar modelo final sobre test global (ver acta en docs/acta_oe4_dp.md)
+docker compose -f docker/docker-compose.yml run --rm evaluator
 
-# 3) Sistema reactivo completo (panel + agregador daemon) — operación desde el panel:
+# D. Sistema completo interactivo — Panel operacional + agregador daemon
+#    (Recomendado para ver el demo: monitoreo en vivo de convergencia y consumo de ε)
+cd ~/tfg
 docker compose -f docker/docker-compose.yml -f docker/docker-compose.daemon.yml up --build
-#   Panel: http://localhost:8501  (login inicial: operador / Cambiar123! → fuerza cambio)
-#   Operador: Configurar entrenamiento → Control ▶ Iniciar → el daemon arranca; progreso en vivo.
 
-# Panel solo-monitoreo en el host (sin escribir): streamlit run src/dashboard/app.py
+#    Luego abrir: http://localhost:8501
+#    Login inicial: usuario "operador" → contraseña "Cambiar123!" → fuerza cambio
+#    Operador: Configurar → Iniciar (el daemon arranca 3 nodos) → Monitoreo en vivo
 ```
 
 Scripts de evaluación (OE4/P2): `scripts/partition_test.py` (test por nodo), `scripts/train_mono_nodo.py`
