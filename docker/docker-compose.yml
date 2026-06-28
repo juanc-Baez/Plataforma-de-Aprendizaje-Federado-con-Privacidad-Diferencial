@@ -170,6 +170,7 @@ services:
       TFG_DB_PATH: /app/outputs/tfg.db
     volumes:
       - ../outputs:/app/outputs            # RW: SQLite + metas + resultado cruzada
+      - /var/run/docker.sock:/var/run/docker.sock  # acceso a Docker para ejecutar evaluador
     ports:
       - "8501:8501"
     networks:

@@ -215,7 +215,7 @@ def init_db() -> None:
 def create_experiment(
     nombre: str,
     hiperparametros: Dict,
-    presupuesto_epsilon: float,
+    presupuesto_epsilon: Optional[float],
     delta: float = 1e-5,
     run_id: Optional[str] = None,
 ) -> str:
@@ -223,8 +223,9 @@ def create_experiment(
     Persiste una configuracion (HU-001 AC4) en estado 'configurado'. El CHECK
     rechaza ε>10 a nivel de base (HU-001 AC3). `hiperparametros` se guarda como
     JSON (num_rounds, learning_rate, batch_size, ...). Devuelve el run_id.
+    Si presupuesto_epsilon es None, el entrenamiento corre sin DP.
     """
-    if presupuesto_epsilon > EPSILON_MAX:
+    if presupuesto_epsilon is not None and presupuesto_epsilon > EPSILON_MAX:
         raise ValueError(
             f"presupuesto_epsilon={presupuesto_epsilon} excede ε≤{EPSILON_MAX}."
         )

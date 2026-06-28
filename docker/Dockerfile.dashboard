@@ -5,6 +5,11 @@ FROM python:3.10-slim
 
 WORKDIR /app
 
+# Instalar Docker CLI (para ejecutar evaluador desde el panel)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        docker.io \
+    && rm -rf /var/lib/apt/lists/*
+
 # streamlit arrastra pandas/altair/pyarrow; bcrypt para los hashes de auth.
 COPY requirements.txt .
 RUN pip install --no-cache-dir \

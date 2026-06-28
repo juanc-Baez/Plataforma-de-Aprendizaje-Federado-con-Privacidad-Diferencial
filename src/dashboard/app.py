@@ -1,19 +1,15 @@
 """
-Panel de operación y monitoreo (OE3 + HU-012).
-
-- Autenticación con roles (auth.py): operador (acciones) y auditor (solo lectura).
-- Monitoreo (read-only): convergencia, ε vs presupuesto (HU-09), detalle por nodo, tabla OE4.
-- Operador: configurar entrenamiento (HU-001), gobernanza de nodos (HU-002),
-  control Iniciar/Detener (HU-004/005) vía flags reactivos (el agregador daemon los ejecuta).
-
-Uso:  streamlit run src/dashboard/app.py
-(En producción corre como servicio docker con la DB montada rw; ver docker-compose.)
+Panel de operación y monitoreo — Plataforma FL con Privacidad Diferencial.
 """
 import hashlib
 import json
+import subprocess
 import sys
+import time
+import uuid
 from pathlib import Path
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -22,242 +18,871 @@ from src.common import db, auth  # noqa: E402
 
 OUT = Path(__file__).resolve().parents[2] / "outputs"
 
-st.set_page_config(page_title="FL + DP — Panel de operación", layout="wide")
+st.set_page_config(
+    page_title="Plataforma FL · Panel",
+    layout="wide",
+    initial_sidebar_state="expanded",
+    menu_items={},
+)
+
+# Ocultar botón Deploy y decoración de Streamlit
+st.markdown("""
+<style>
+[data-testid="stAppDeployButton"] {display:none !important;}
+[data-testid="stToolbarActions"]  {display:none !important;}
+[data-testid="stDecoration"]      {display:none !important;}
+.stAppDeployButton                {display:none !important;}
+#MainMenu                         {visibility:hidden;}
+footer                            {visibility:hidden;}
+</style>
+""", unsafe_allow_html=True)
+
 db.init_db()
-auth.seed_operador_inicial()   # idempotente: crea operador/Cambiar123! la 1ra vez
+auth.seed_operador_inicial()
 
 
-# ====================== helpers de datos ======================
+# ── helpers ───────────────────────────────────────────────────────────────────
+
 def _meta(tag: str) -> dict | None:
     p = OUT / f"modelo_{tag}_seed42.meta.json"
     return json.loads(p.read_text()) if p.exists() else None
 
 
 def _cross() -> dict | None:
-    for p in (OUT / "resultado_evaluacion_cruzada.json",
-              Path(__file__).resolve().parents[2] / "docs" / "resultado_evaluacion_cruzada.json"):
+    for p in (
+        OUT / "resultado_evaluacion_cruzada.json",
+        Path(__file__).resolve().parents[2] / "docs" / "resultado_evaluacion_cruzada.json",
+    ):
         if p.exists():
             return json.loads(p.read_text())
     return None
 
 
-# ====================== autenticación ======================
+def _hp(exp: dict) -> dict:
+    """Deserializa hiperparametros si llega como string (list_experiments no lo hace)."""
+    hp = exp.get("hiperparametros", {})
+    if isinstance(hp, str):
+        hp = json.loads(hp or "{}")
+    return hp
+
+
+def _estado_color(estado: str) -> str:
+    if estado == "en_curso":          return "#43A047"
+    if estado == "completado":        return "#1E88E5"
+    if "detenido" in estado:          return "#E53935"
+    if estado == "fallido":           return "#E53935"
+    return "#9E9E9E"
+
+
+def _estado_label(estado: str) -> str:
+    return {
+        "en_curso":            "En Ejecución",
+        "completado":          "Completado",
+        "configurado":         "Configurado",
+        "detenido_privacidad": "Detenido · presupuesto ε",
+        "detenido_operador":   "Detenido por operador",
+        "fallido":             "Fallido",
+    }.get(estado, estado)
+
+
+def _badge(estado: str) -> None:
+    color = _estado_color(estado)
+    st.markdown(
+        f'<span style="background:{color};color:#fff;padding:4px 14px;'
+        f'border-radius:4px;font-size:0.82rem;font-weight:600">'
+        f'{_estado_label(estado)}</span>',
+        unsafe_allow_html=True,
+    )
+
+
+def _estado_nodo(node_id: str, rounds_list: list, node_metrics: list) -> str:
+    if not rounds_list:
+        return "sin_datos"
+    ult = max(r["numero_ronda"] for r in rounds_list)
+    for nm in node_metrics:
+        if nm["node_id"] == node_id and nm["numero_ronda"] == ult:
+            return "activo" if nm.get("participated") else "inactivo"
+    return "sin_datos"
+
+
+# ── autenticación ─────────────────────────────────────────────────────────────
+
 def vista_login() -> None:
-    st.title("Plataforma de Aprendizaje Federado con Privacidad Diferencial")
-    st.subheader("Ingreso al panel de operación")
-    with st.form("login"):
-        u = st.text_input("Usuario")
-        p = st.text_input("Contraseña", type="password")
-        if st.form_submit_button("Ingresar"):
-            r = auth.autenticar(u.strip(), p)
-            if r.ok:
-                st.session_state.update(usuario=u.strip(), rol=r.rol, must_change=r.must_change)
-                st.rerun()
-            else:
-                st.error(r.error)
-    st.caption("Primer ingreso: usuario `operador`, contraseña `Cambiar123!` (deberá cambiarla).")
+    _, col, _ = st.columns([1, 1.2, 1])
+    with col:
+        st.markdown("## 🅰 Plataforma")
+        st.markdown("Aprendizaje Federado con Privacidad Diferencial")
+        st.caption("Acceso restringido al personal autorizado")
+        st.markdown("---")
+        with st.form("login"):
+            u = st.text_input("Usuario")
+            p = st.text_input("Contraseña", type="password")
+            if st.form_submit_button("Ingresar", use_container_width=True):
+                if not u.strip():
+                    st.error("Ingresá tu usuario.")
+                else:
+                    r = auth.autenticar(u.strip(), p)
+                    if r.ok:
+                        st.session_state.update(
+                            usuario=u.strip(), rol=r.rol, must_change=r.must_change
+                        )
+                        st.rerun()
+                    else:
+                        st.error(r.error)
+        st.caption("Primer ingreso: usuario `operador` · contraseña `Cambiar123!`")
 
 
 def vista_cambio_password() -> None:
-    st.title("Cambio de contraseña obligatorio")
-    st.info("Es tu primer ingreso. Definí una contraseña nueva para continuar.")
-    with st.form("cambio"):
-        n1 = st.text_input("Nueva contraseña", type="password")
-        n2 = st.text_input("Repetir contraseña", type="password")
-        st.caption("Mínimo 8 caracteres, con mayúscula, minúscula, número y carácter especial.")
-        if st.form_submit_button("Guardar"):
-            if n1 != n2:
-                st.error("Las contraseñas no coinciden.")
-            else:
-                ok, msg = auth.cambiar_password(st.session_state["usuario"], n1)
-                (st.error if not ok else st.success)(msg)
-                if ok:
-                    st.session_state["must_change"] = False
-                    st.rerun()
+    _, col, _ = st.columns([1, 1.2, 1])
+    with col:
+        st.markdown("## Cambio de contraseña")
+        st.info("Es tu primer ingreso. Definí una contraseña nueva para continuar.")
+        with st.form("cambio"):
+            n1 = st.text_input("Nueva contraseña", type="password")
+            n2 = st.text_input("Repetir contraseña", type="password")
+            st.caption("Mínimo 8 caracteres · mayúscula · minúscula · número · símbolo")
+            if st.form_submit_button("Guardar y continuar", use_container_width=True):
+                if n1 != n2:
+                    st.error("Las contraseñas no coinciden.")
+                else:
+                    ok, msg = auth.cambiar_password(st.session_state["usuario"], n1)
+                    if ok:
+                        st.session_state["must_change"] = False
+                        st.rerun()
+                    else:
+                        st.error(msg)
 
 
-# ====================== monitoreo (read-only, ambos roles) ======================
+# ── monitoreo ─────────────────────────────────────────────────────────────────
+
 def vista_monitoreo() -> None:
-    st.header("Monitoreo de experimentos")
+    rol = st.session_state["rol"]
     exps = db.list_experiments()
     if not exps:
-        st.warning("No hay experimentos en la base.")
+        st.title("Monitoreo")
+        st.info("No hay entrenamientos registrados aún. Creá uno desde **Configuración**.")
         return
-    labels = {f"{e['run_id']}  ·  {e['estado']}": e["run_id"] for e in exps}
-    run_id = labels[st.selectbox("Experimento", list(labels))]
-    exp = db.get_experiment(run_id)
-    rounds = db.get_rounds(run_id)
-    nodes = db.get_node_metrics(run_id)
-    ev = db.get_evaluation(run_id)
-    es_dp = exp.get("noise_multiplier") is not None
-    eps_final = max((r["epsilon_acumulado"] for r in rounds
-                     if r["epsilon_acumulado"] is not None), default=None)
 
-    c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Estado", exp["estado"])
-    c2.metric("Presupuesto ε", f"{exp['presupuesto_epsilon']:.1f}")
-    c3.metric("Ruido (σ)", f"{exp['noise_multiplier']:.3f}" if exp["noise_multiplier"] else "— sin DP")
-    c4.metric("AUC test", f"{ev['auc_global']:.4f}" if ev and ev.get("auc_global") else "—")
-    c5.metric("ε final", f"{eps_final:.3f}" if eps_final is not None else "—")
+    labels = {
+        f"{e['run_id']}  ·  {_estado_label(e['estado'])}": e["run_id"]
+        for e in exps
+    }
+
+    # selector en sidebar
+    with st.sidebar:
+        st.markdown("---")
+        st.caption("ENTRENAMIENTO ACTIVO")
+        sel = st.selectbox("run", list(labels), label_visibility="collapsed")
+        run_id = labels[sel]
+        exp = db.get_experiment(run_id)
+        _badge(exp["estado"])
+        rounds_prev = db.get_rounds(run_id)
+        total_r = int(_hp(exp).get("num_rounds") or 0)
+        if rounds_prev:
+            st.caption(f"Ronda {len(rounds_prev)} / {total_r or '?'}")
+        eps_p = exp.get("presupuesto_epsilon")
+        if eps_p:
+            st.caption(f"Presupuesto ε: {eps_p:.1f}")
+
+    exp        = db.get_experiment(run_id)
+    rounds     = db.get_rounds(run_id)
+    node_mets  = db.get_node_metrics(run_id)
+    ev         = db.get_evaluation(run_id)
+    nodos_all  = db.list_nodes()
+    estado     = exp["estado"]
+    presupuesto = float(exp.get("presupuesto_epsilon") or 10.0)
+    es_dp      = exp.get("noise_multiplier") is not None
+
+    # ── header ────────────────────────────────────────────────────────────────
+    h_l, h_r = st.columns([3, 1])
+    with h_l:
+        st.title("Monitoreo del entrenamiento")
+        fecha = (exp.get("fecha_inicio") or "")[:16].replace("T", " ")
+        st.caption(f"{run_id}  ·  {len(nodos_all)} nodos  ·  iniciado {fecha}")
+    with h_r:
+        st.markdown("<div style='padding-top:12px'>", unsafe_allow_html=True)
+        _badge(estado)
+        st.markdown("</div>", unsafe_allow_html=True)
+        if st.button("Refrescar", use_container_width=True):
+            st.rerun()
+
+    if rol == "operador":
+        b1, b2, _ = st.columns([1, 1, 4])
+        if b1.button("Iniciar", disabled=estado != "configurado",
+                     use_container_width=True, type="primary"):
+            db.solicitar_inicio(run_id)
+            st.success("Inicio solicitado. El sistema lo ejecutará en segundos.")
+            st.rerun()
+        if b2.button("Detener", disabled=estado != "en_curso",
+                     use_container_width=True):
+            db.solicitar_detencion(run_id)
+            st.warning("Detención solicitada.")
+            st.rerun()
+
     if exp.get("motivo_finalizacion"):
-        st.error(f"⏹  Motivo de finalización: **{exp['motivo_finalizacion']}**")
+        st.error(f"Motivo de finalización: {exp['motivo_finalizacion']}")
 
-    if rounds:
-        df = pd.DataFrame(rounds).set_index("numero_ronda")
-        a, b = st.columns(2)
-        if df["auc_global"].notna().any():
-            a.subheader("AUC de validación por ronda"); a.line_chart(df[["auc_global"]])
-        if df["loss_global"].notna().any():
-            b.subheader("Pérdida global por ronda"); b.line_chart(df[["loss_global"]])
+    st.markdown("---")
 
-    st.subheader("Privacidad diferencial — consumo de ε (HU-09)")
-    eps_rows = [{"ronda": r["numero_ronda"], "epsilon": r["epsilon_acumulado"]}
-                for r in rounds if r["epsilon_acumulado"] is not None]
-    if es_dp and eps_rows:
-        import altair as alt
-        de = pd.DataFrame(eps_rows); budget = exp["presupuesto_epsilon"]
-        line = alt.Chart(de).mark_line(point=True, color="#d62728").encode(
-            x=alt.X("ronda:Q", title="Ronda"),
-            y=alt.Y("epsilon:Q", title="ε acumulado", scale=alt.Scale(domain=[0, budget * 1.1])))
-        rule = alt.Chart(pd.DataFrame({"y": [budget]})).mark_rule(
-            color="black", strokeDash=[6, 4]).encode(y="y:Q")
-        st.altair_chart(line + rule, width="stretch")
-        st.caption(f"Línea punteada = presupuesto ε≤{budget:.0f}. Al alcanzarlo el sistema se "
-                   f"detiene (estado *detenido_privacidad*).")
+    # ── KPIs ─────────────────────────────────────────────────────────────────
+    df_r = pd.DataFrame(rounds).set_index("numero_ronda") if rounds else pd.DataFrame()
+    ultima_auc = delta_auc = None
+    ultima_loss = delta_loss = None
+    eps_actual = None
+    nodos_ult = 0
+
+    if not df_r.empty:
+        auc_s = df_r["auc_global"].dropna()
+        if not auc_s.empty:
+            ultima_auc = float(auc_s.iloc[-1])
+            if len(auc_s) >= 2:
+                delta_auc = ultima_auc - float(auc_s.iloc[-2])
+        loss_s = df_r["loss_global"].dropna()
+        if not loss_s.empty:
+            ultima_loss = float(loss_s.iloc[-1])
+            if len(loss_s) >= 2:
+                delta_loss = ultima_loss - float(loss_s.iloc[-2])
+        eps_s = df_r["epsilon_acumulado"].dropna()
+        if not eps_s.empty:
+            eps_actual = float(eps_s.iloc[-1])
+        if rounds:
+            ult_n = max(r["numero_ronda"] for r in rounds)
+            nodos_ult = sum(
+                1 for nm in node_mets
+                if nm["numero_ronda"] == ult_n and nm.get("participated")
+            )
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(
+        "Precisión global (AUC)",
+        f"{ultima_auc:.3f}" if ultima_auc is not None else "—",
+        f"{delta_auc:+.3f}" if delta_auc is not None else None,
+    )
+    k2.metric(
+        "Pérdida global",
+        f"{ultima_loss:.3f}" if ultima_loss is not None else "—",
+        f"{delta_loss:+.3f}" if delta_loss is not None else None,
+        delta_color="inverse",
+    )
+    if es_dp and eps_actual is not None:
+        pct = eps_actual / presupuesto * 100
+        k3.metric("ε consumido", f"{eps_actual:.2f}",
+                  f"{pct:.0f}% del presupuesto ({presupuesto:.1f})")
     else:
-        st.info("Este experimento no usa privacidad diferencial.")
+        k3.metric("ε consumido", "— sin DP")
+    k4.metric(
+        "Nodos última ronda",
+        f"{nodos_ult} / {len(nodos_all)}",
+        "Todos activos" if nodos_ult == len(nodos_all) > 0 else None,
+    )
 
-    if nodes:
-        st.subheader("Detalle por nodo")
-        dn = pd.DataFrame(nodes)
-        resumen = (dn.groupby("node_id").agg(
-            rondas=("participated", "sum"), num_samples=("num_samples", "max"),
-            loss_local=("loss_local", "last"), epsilon_local=("epsilon_local", "last"))
-            .reset_index())
-        st.dataframe(resumen, width="stretch", hide_index=True)
+    st.markdown("---")
 
-    _tabla_oe4(eps_final)
+    # ── tabs ─────────────────────────────────────────────────────────────────
+    tab_conv, tab_dp, tab_nodos, tab_eval = st.tabs([
+        "Convergencia",
+        "Privacidad diferencial",
+        "Nodos",
+        "Evaluación del modelo",
+    ])
 
+    # TAB 1: Convergencia
+    with tab_conv:
+        if df_r.empty:
+            st.info("Sin rondas registradas aún.")
+        else:
+            c1, c2 = st.columns(2)
+            with c1:
+                st.subheader("Precisión (AUC) por ronda")
+                d = df_r[["auc_global"]].dropna().reset_index()
+                if not d.empty:
+                    ch = (alt.Chart(d)
+                          .mark_line(point=True, color="#1E88E5")
+                          .encode(
+                              x=alt.X("numero_ronda:Q", title="Ronda"),
+                              y=alt.Y("auc_global:Q", title="AUC",
+                                      scale=alt.Scale(zero=False)),
+                              tooltip=["numero_ronda", "auc_global"],
+                          ).properties(height=240))
+                    st.altair_chart(ch, use_container_width=True)
+                else:
+                    st.info("Sin datos de precisión por ronda aún.")
+            with c2:
+                st.subheader("Pérdida por ronda")
+                d = df_r[["loss_global"]].dropna().reset_index()
+                if not d.empty:
+                    ch = (alt.Chart(d)
+                          .mark_line(point=True, color="#FB8C00")
+                          .encode(
+                              x=alt.X("numero_ronda:Q", title="Ronda"),
+                              y=alt.Y("loss_global:Q", title="Loss",
+                                      scale=alt.Scale(zero=False)),
+                              tooltip=["numero_ronda", "loss_global"],
+                          ).properties(height=240))
+                    st.altair_chart(ch, use_container_width=True)
+                else:
+                    st.info("Sin datos de pérdida por ronda aún.")
 
-def _tabla_oe4(eps_final) -> None:
-    st.subheader("OE4 — aislamiento vs federación vs privacidad")
-    cross = _cross(); base = _meta("federado_sinDP") or _meta("baseline_sinDP"); dp = _meta("federado_DP_eps8")
-    filas = []
-    if cross:
-        a = cross["analisis"]
-        filas += [{"Condición": "Mono-nodo (in-distribution)", "AUC macro": a["mono_in_dist_promedio"], "ε": "N/A"},
-                  {"Condición": "Mono-nodo (out-distribution)", "AUC macro": a["mono_out_dist_promedio"], "ε": "N/A"}]
-    if base:
-        filas.append({"Condición": "Federado sin DP", "AUC macro": round(base["metrics"]["auc_macro"], 4), "ε": "N/A"})
-    if dp:
-        filas.append({"Condición": "Federado con DP (ε≤8)", "AUC macro": round(dp["metrics"]["auc_macro"], 4),
-                      "ε": f"{eps_final:.2f}" if eps_final else "≤8"})
-    if filas:
-        st.dataframe(pd.DataFrame(filas), width="stretch", hide_index=True)
-        if base and dp:
-            pr = [{"Condición": c, "Hernia (rara)": m["auc_por_patologia"].get("Hernia"),
-                   "Effusion (común)": m["auc_por_patologia"].get("Effusion")}
-                  for c, m in [("sin DP", base), ("con DP", dp)]]
-            st.dataframe(pd.DataFrame(pr), width="stretch", hide_index=True)
+            # tabla resumen de rondas
+            with st.expander("Ver tabla de rondas"):
+                cols_show = [c for c in
+                             ["numero_ronda", "auc_global", "loss_global",
+                              "epsilon_acumulado", "estado"]
+                             if c in df_r.columns or c == "numero_ronda"]
+                st.dataframe(
+                    df_r.reset_index()[cols_show],
+                    use_container_width=True, hide_index=True
+                )
 
+    # TAB 2: Privacidad
+    with tab_dp:
+        eps_rows = [
+            {"ronda": r["numero_ronda"], "ε acumulado": r["epsilon_acumulado"]}
+            for r in rounds if r.get("epsilon_acumulado") is not None
+        ]
+        if not es_dp or not eps_rows:
+            st.info("Este entrenamiento no utiliza privacidad diferencial.")
+        else:
+            c_ch, c_card = st.columns([2, 1])
+            with c_ch:
+                st.subheader("Consumo de privacidad por ronda")
+                de = pd.DataFrame(eps_rows)
+                adv80 = presupuesto * 0.8
+                linea = (alt.Chart(de)
+                         .mark_line(point=True, color="#7B1FA2")
+                         .encode(
+                             x=alt.X("ronda:Q", title="Ronda"),
+                             y=alt.Y("ε acumulado:Q",
+                                     scale=alt.Scale(domain=[0, presupuesto * 1.1])),
+                             tooltip=["ronda", "ε acumulado"],
+                         ))
+                rule_b = (alt.Chart(pd.DataFrame({"y": [presupuesto]}))
+                          .mark_rule(color="#E53935", strokeDash=[6, 4], strokeWidth=2)
+                          .encode(y="y:Q"))
+                rule_80 = (alt.Chart(pd.DataFrame({"y": [adv80]}))
+                           .mark_rule(color="#FB8C00", strokeDash=[4, 4])
+                           .encode(y="y:Q"))
+                st.altair_chart(
+                    (linea + rule_b + rule_80).properties(height=300),
+                    use_container_width=True,
+                )
+                st.caption(
+                    f"Línea roja = presupuesto ε ≤ {presupuesto:.1f}  ·  "
+                    f"Línea naranja = advertencia 80%"
+                )
+            with c_card:
+                st.subheader("Estado de privacidad")
+                if eps_actual is not None:
+                    pct = eps_actual / presupuesto * 100
+                    if pct >= 100:
+                        st.error("Presupuesto agotado")
+                    elif pct >= 80:
+                        st.warning("Cerca del límite")
+                    else:
+                        st.success("Dentro del presupuesto")
+                    st.metric("Consumido", f"{eps_actual:.3f} / {presupuesto:.1f}")
+                    st.progress(min(pct / 100, 1.0))
+                    rondas_hechas = len(eps_rows)
+                    total_rondas = int(_hp(exp).get("num_rounds") or rondas_hechas)
+                    restantes = max(0, total_rondas - rondas_hechas)
+                    st.caption(f"{pct:.1f}% del presupuesto")
+                    st.caption(f"{restantes} rondas restantes")
+                    if exp.get("noise_multiplier"):
+                        st.metric("Multiplicador de ruido (σ)",
+                                  f"{exp['noise_multiplier']:.4f}")
 
-# ====================== operador: D1 configurar (HU-001) ======================
-def vista_configurar() -> None:
-    st.header("Configurar entrenamiento (HU-001)")
-    with st.form("config"):
-        nombre = st.text_input("Nombre del experimento", "Federado FedAvg + DP")
-        col = st.columns(3)
-        eps = col[0].number_input("Presupuesto ε (≤10)", 1.0, 10.0, 8.0, 0.5)
-        rondas = col[1].number_input("Rondas", 1, 100, 30)
-        batch = col[2].number_input("Batch lógico", 8, 1024, 256, 8)
-        col2 = st.columns(3)
-        lr = col2[0].number_input("Learning rate", 1e-4, 1e-1, 5e-2, format="%.4f")
-        epochs = col2[1].number_input("Épocas locales", 1, 5, 1)
-        dp_on = col2[2].checkbox("Privacidad diferencial", value=True)
-        if st.form_submit_button("Crear configuración"):
-            hp = {"num_rounds": int(rondas), "learning_rate": float(lr),
-                  "batch_size": int(batch), "local_epochs": int(epochs), "dp_enabled": dp_on}
-            try:
-                run_id = db.create_experiment(nombre=nombre, hiperparametros=hp,
-                                              presupuesto_epsilon=float(eps))
-                st.success(f"Configuración creada: **{run_id}** (estado: configurado). "
-                           f"Iniciala desde la vista *Control*.")
-            except Exception as exc:
-                st.error(f"No se pudo crear: {exc}")
-    st.subheader("Experimentos configurados")
-    cfg = [e for e in db.list_experiments() if e["estado"] == "configurado"]
-    if cfg:
-        st.dataframe(pd.DataFrame([{"run_id": e["run_id"], "nombre": e["nombre"],
-                                    "ε": e["presupuesto_epsilon"]} for e in cfg]),
-                     width="stretch", hide_index=True)
+    # TAB 3: Nodos
+    with tab_nodos:
+        if not node_mets:
+            st.info("Sin métricas por nodo registradas aún.")
+        else:
+            nodos_ids = sorted({nm["node_id"] for nm in node_mets})
+            node_sel = st.selectbox("Seleccioná un nodo", nodos_ids)
+            nm_nodo = [nm for nm in node_mets if nm["node_id"] == node_sel]
+            dn = pd.DataFrame(nm_nodo)
 
+            st.markdown("---")
+            col_id, col_loss_n, col_eps_n = st.columns([1, 1.5, 1.5])
 
-# ====================== operador: D2 gobernanza de nodos (HU-002) ======================
-def vista_nodos() -> None:
-    st.header("Gobernanza del consorcio — padrón de nodos (HU-002)")
-    st.caption("El alta registra la **huella X.509** de un certificado YA emitido por la CA "
-               "(`gen_certs.sh`). No emite el certificado ni habilita por sí sola la conexión "
-               "mTLS: el nodo conecta solo si presenta su `.crt` firmado por la CA.")
-    nodos = db.list_nodes()
-    if nodos:
-        st.dataframe(pd.DataFrame([{"node_id": n["node_id"],
-                                    "huella": n["fingerprint_certificado"][:40] + "…",
-                                    "alta": n["fecha_alta"]} for n in nodos]),
-                     width="stretch", hide_index=True)
-    with st.form("alta_nodo"):
-        node_id = st.text_input("node_id (p.ej. node_4)")
-        cert = st.file_uploader("Certificado .crt del nodo (emitido por la CA)", type=["crt", "pem"])
-        if st.form_submit_button("Registrar en el padrón"):
-            if not node_id or cert is None:
-                st.error("Completá node_id y subí el .crt.")
-            else:
-                huella = "SHA256:" + hashlib.sha256(cert.read()).hexdigest()
-                try:
-                    db.register_node(node_id.strip(), huella)
-                    st.success(f"Nodo **{node_id}** registrado en el padrón.")
-                    st.rerun()
-                except db.NodeAlreadyExists:
-                    st.error(f"El nodo '{node_id}' ya está registrado.")
+            with col_id:
+                nodo_info = next((n for n in nodos_all if n["node_id"] == node_sel), None)
+                st.markdown("**Identidad del nodo**")
+                st.markdown(f"**{node_sel}**")
+                if nodo_info:
+                    fp = nodo_info["fingerprint_certificado"]
+                    st.caption(f"SHA256: {fp[7:37]}…")
+                    st.caption(f"Alta: {nodo_info['fecha_alta'][:10]}")
+                participaciones = sum(1 for nm in nm_nodo if nm.get("participated"))
+                st.markdown("**Participación**")
+                st.caption(f"{participaciones} / {len(nm_nodo)} rondas")
+                if participaciones < len(nm_nodo):
+                    st.warning("Dejó de participar en alguna ronda")
 
+            with col_loss_n:
+                st.markdown("**Pérdida local por ronda**")
+                d = dn[["numero_ronda", "loss_local"]].dropna()
+                if not d.empty:
+                    ch = (alt.Chart(d)
+                          .mark_line(point=True, color="#E53935")
+                          .encode(
+                              x=alt.X("numero_ronda:Q", title="Ronda"),
+                              y=alt.Y("loss_local:Q", title="Pérdida",
+                                      scale=alt.Scale(zero=False)),
+                              tooltip=["numero_ronda", "loss_local"],
+                          ).properties(height=220))
+                    st.altair_chart(ch, use_container_width=True)
+                else:
+                    st.info("Sin datos de pérdida local.")
 
-# ====================== operador: E3 control Iniciar/Detener (HU-004/005) ======================
-def vista_control() -> None:
-    st.header("Control de entrenamiento (HU-004/005)")
-    st.caption("Los botones **señalizan** al agregador (escriben un flag); el agregador daemon "
-               "ejecuta la corrida. El panel no orquesta Docker.")
-    exps = db.list_experiments()
-    if not exps:
-        st.warning("No hay experimentos. Configurá uno primero."); return
-    labels = {f"{e['run_id']} · {e['estado']}": e["run_id"] for e in exps}
-    run_id = labels[st.selectbox("Experimento", list(labels))]
-    exp = db.get_experiment(run_id)
-    a, b = st.columns(2)
-    if a.button("▶ Iniciar", disabled=exp["estado"] != "configurado", width="stretch"):
-        db.solicitar_inicio(run_id); st.success("Inicio solicitado. El agregador lo tomará."); st.rerun()
-    if b.button("⏹ Detener", disabled=exp["estado"] != "en_curso", width="stretch"):
-        db.solicitar_detencion(run_id); st.warning("Detención solicitada."); st.rerun()
-    st.metric("Estado actual", exp["estado"])
-    rounds = db.get_rounds(run_id)
-    if rounds:
-        st.line_chart(pd.DataFrame(rounds).set_index("numero_ronda")[["loss_global"]])
-    if st.button("↻ Refrescar"):
+            with col_eps_n:
+                if es_dp:
+                    st.markdown("**ε local acumulado**")
+                    d = dn[["numero_ronda", "epsilon_local"]].dropna()
+                    if not d.empty:
+                        regla = (alt.Chart(pd.DataFrame({"y": [presupuesto]}))
+                                 .mark_rule(color="#E53935", strokeDash=[6, 4])
+                                 .encode(y="y:Q"))
+                        ch = (alt.Chart(d)
+                              .mark_line(point=True, color="#7B1FA2")
+                              .encode(
+                                  x=alt.X("numero_ronda:Q", title="Ronda"),
+                                  y=alt.Y("epsilon_local:Q", title="ε local",
+                                          scale=alt.Scale(domain=[0, presupuesto * 1.1])),
+                                  tooltip=["numero_ronda", "epsilon_local"],
+                              ).properties(height=220))
+                        st.altair_chart(ch + regla, use_container_width=True)
+                    else:
+                        st.info("Sin datos de ε local.")
+                else:
+                    st.info("Sin DP en este entrenamiento.")
+
+            st.caption(
+                "Las curvas terminan en la última ronda en que el nodo participó."
+            )
+
+    # TAB 4: Evaluación del modelo
+    with tab_eval:
+        if not ev:
+            st.info(
+                "La evaluación del modelo se ejecuta una vez finalizado el entrenamiento."
+            )
+            if st.button("Ejecutar evaluador", type="primary", use_container_width=True):
+                with st.spinner("Evaluando modelo en test global..."):
+                    try:
+                        result = subprocess.run(
+                            [
+                                "/usr/bin/docker", "compose",
+                                "-f", "/app/docker/docker-compose.yml",
+                                "run", "--rm", "evaluator"
+                            ],
+                            cwd="/app",
+                            capture_output=True,
+                            text=True,
+                            timeout=3600,
+                        )
+                        if result.returncode == 0:
+                            st.success("Evaluación completada. Refrescando...")
+                            time.sleep(2)
+                            st.rerun()
+                        else:
+                            st.error(f"Error: {result.stderr[-500:] if result.stderr else 'desconocido'}")
+                    except subprocess.TimeoutExpired:
+                        st.error("Timeout (1 hora).")
+                    except Exception as e:
+                        st.error(f"Error: {e}")
+        else:
+            auc_pp = ev.get("auc_por_patologia") or {}
+
+            # metadatos del modelo
+            a1, a2, a3, a4 = st.columns(4)
+            arq = ev.get("arquitectura", "ResNet-18")
+            a1.metric("Arquitectura", arq.split("(")[0].strip())
+            a2.metric("Parámetros", f"{ev.get('num_parametros', 0):,}")
+            fecha_ev = (ev.get("timestamp_evaluacion") or "")[:16].replace("T", " ")
+            a3.metric("Fecha de evaluación", fecha_ev)
+
+            raw_path = ev.get("path_modelo_exportado") or ""
+            pth_path = Path(raw_path) if raw_path else None
+            if pth_path and not pth_path.exists():
+                pth_path = OUT / Path(raw_path).name
+            if pth_path and pth_path.exists():
+                with open(pth_path, "rb") as f:
+                    a4.download_button(
+                        "Descargar pesos (.pth)",
+                        f.read(),
+                        file_name=pth_path.name,
+                        use_container_width=True,
+                        type="primary",
+                    )
+
+            st.markdown("---")
+
+            # métricas de evaluación
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("AUC macro", f"{ev['auc_global']:.3f}" if ev.get("auc_global") else "—",
+                      "14 patologías · promedio")
+            m2.metric("Precisión macro",
+                      f"{ev['precision_global']:.3f}" if ev.get("precision_global") else "—")
+            m3.metric("Recall macro",
+                      f"{ev['recall_global']:.3f}" if ev.get("recall_global") else "—")
+            m4.metric("F1 macro",
+                      f"{ev['f1_global']:.3f}" if ev.get("f1_global") else "—")
+
+            st.markdown("---")
+
+            # AUC por patología
+            if auc_pp:
+                col_bar, col_tabla = st.columns([3, 2])
+                with col_bar:
+                    st.subheader("AUC por patología")
+                    sorted_pp = sorted(
+                        [(p, v) for p, v in auc_pp.items() if v is not None],
+                        key=lambda x: x[1], reverse=True,
+                    )
+                    for pat, auc_val in sorted_pp:
+                        c1, c2, c3 = st.columns([2.5, 4, 0.8])
+                        c1.caption(pat)
+                        c2.progress(float(auc_val))
+                        c3.caption(f"{auc_val:.3f}")
+                with col_tabla:
+                    # tabla comparación de condiciones
+                    _tabla_comparacion(eps_actual)
+
+    # auto-refresh cada 30 segundos si está en_curso
+    if estado == "en_curso":
+        st.markdown("---")
+        st.caption("Refrescando automáticamente cada 30 segundos...")
+        time.sleep(30)
         st.rerun()
 
 
-# ====================== router ======================
+def _tabla_comparacion(eps_final) -> None:
+    cross = _cross()
+    base  = _meta("federado_sinDP") or _meta("baseline_sinDP")
+    dp    = _meta("federado_DP_eps8")
+    filas = []
+    if cross:
+        a = cross.get("analisis", {})
+        if a.get("mono_in_dist_promedio"):
+            filas.append({"Condición": "Aislado (datos propios)",
+                          "AUC macro": a["mono_in_dist_promedio"], "ε": "—"})
+        if a.get("mono_out_dist_promedio"):
+            filas.append({"Condición": "Aislado (datos ajenos)",
+                          "AUC macro": a["mono_out_dist_promedio"], "ε": "—"})
+    if base:
+        filas.append({"Condición": "Federado sin privacidad",
+                      "AUC macro": round(base["metrics"]["auc_macro"], 4), "ε": "—"})
+    if dp:
+        filas.append({"Condición": "Federado con privacidad",
+                      "AUC macro": round(dp["metrics"]["auc_macro"], 4),
+                      "ε": f"{eps_final:.2f}" if eps_final else "≤ 8"})
+    if filas:
+        st.subheader("Comparación de condiciones")
+        st.dataframe(pd.DataFrame(filas), use_container_width=True, hide_index=True)
+
+
+# ── gobernanza ────────────────────────────────────────────────────────────────
+
+def vista_nodos() -> None:
+    rol = st.session_state["rol"]
+    st.title("Nodos del consorcio")
+    st.caption(
+        "Padrón de instituciones autorizadas a participar en el entrenamiento federado. "
+        "Cada nodo se autentica mediante un certificado X.509 firmado por la autoridad "
+        "certificadora del consorcio."
+    )
+
+    nodos = db.list_nodes()
+    exps  = db.list_experiments()
+    all_rounds: list = []
+    all_nm:    list = []
+    for e in exps:
+        all_rounds += db.get_rounds(e["run_id"])
+        all_nm     += db.get_node_metrics(e["run_id"])
+
+    # ── acciones ──────────────────────────────────────────────────────────────
+    col_btns = st.columns([2, 2, 2, 4])
+    abrir = col_btns[0].button(
+        "+ Registrar nodo",
+        type="primary", use_container_width=True,
+        disabled=(rol != "operador"),
+    )
+    if abrir:
+        st.session_state["show_alta"] = not st.session_state.get("show_alta", False)
+
+    if nodos:
+        df_dl = pd.DataFrame([{
+            "node_id": n["node_id"],
+            "fingerprint_certificado": n["fingerprint_certificado"],
+            "fecha_alta": n["fecha_alta"],
+        } for n in nodos])
+        col_btns[1].download_button(
+            "Exportar listado (.csv)",
+            df_dl.to_csv(index=False).encode(),
+            "nodos_consorcio.csv", "text/csv",
+            use_container_width=True,
+        )
+
+    n_inact = sum(
+        1 for n in nodos
+        if _estado_nodo(n["node_id"], all_rounds, all_nm) != "activo"
+    )
+    st.caption(
+        f"{len(nodos)} nodos registrados"
+        + (f" · {n_inact} sin participar en la última ronda" if n_inact else "")
+    )
+
+    # ── tabla ─────────────────────────────────────────────────────────────────
+    st.markdown("---")
+    col_main, col_log = st.columns([3, 2])
+
+    with col_main:
+        if nodos:
+            tabla = []
+            for n in nodos:
+                nid = n["node_id"]
+                est = _estado_nodo(nid, all_rounds, all_nm)
+                parts = [nm for nm in all_nm if nm["node_id"] == nid and nm.get("participated")]
+                if parts:
+                    ult = max(parts, key=lambda x: (x["run_id"], x["numero_ronda"]))
+                    ult_str = f"Ronda {ult['numero_ronda']}"
+                else:
+                    ult_str = "Nunca"
+                estado_txt = (
+                    "Activo" if est == "activo"
+                    else ("Inactivo" if est == "inactivo" else "Sin datos")
+                )
+                tabla.append({
+                    "Nodo": nid,
+                    "Huella del certificado": n["fingerprint_certificado"][:38] + "…",
+                    "Fecha de alta": n["fecha_alta"][:10],
+                    "Estado": estado_txt,
+                    "Última participación": ult_str,
+                })
+            st.dataframe(
+                pd.DataFrame(tabla),
+                use_container_width=True, hide_index=True,
+            )
+        else:
+            st.info("No hay nodos registrados aún.")
+
+        # form alta (toggle)
+        if st.session_state.get("show_alta") and rol == "operador":
+            st.markdown("---")
+            st.subheader("Registrar nuevo nodo")
+            node_id_in = st.text_input(
+                "Identificador del nodo",
+                placeholder="p.ej. node_4",
+                key="alta_nid",
+            )
+            if node_id_in:
+                existe = any(n["node_id"] == node_id_in.strip() for n in nodos)
+                if existe:
+                    st.error("Identificador ya registrado.")
+                else:
+                    st.success("Identificador disponible.")
+            cert = st.file_uploader(
+                "Certificado .crt (emitido por la autoridad certificadora)",
+                type=["crt", "pem"], key="alta_cert",
+            )
+            st.caption(
+                "El sistema extrae la huella SHA-256 del certificado y la guarda en el padrón. "
+                "La autenticación mTLS ocurre en cada conexión del nodo al agregador."
+            )
+            ca, cb = st.columns(2)
+            if ca.button("Registrar", type="primary", use_container_width=True):
+                if not node_id_in or cert is None:
+                    st.error("Completá el identificador y subí el certificado.")
+                else:
+                    huella = "SHA256:" + hashlib.sha256(cert.read()).hexdigest()
+                    try:
+                        db.register_node(node_id_in.strip(), huella)
+                        st.success(f"Nodo **{node_id_in}** registrado.")
+                        st.session_state["show_alta"] = False
+                        st.rerun()
+                    except db.NodeAlreadyExists:
+                        st.error("El nodo ya está registrado.")
+            if cb.button("Cancelar", use_container_width=True):
+                st.session_state["show_alta"] = False
+                st.rerun()
+
+    with col_log:
+        st.markdown("**Actividad reciente**")
+        recientes = sorted(
+            [nm for nm in all_nm if nm.get("participated")],
+            key=lambda x: (x["run_id"], x["numero_ronda"]),
+            reverse=True,
+        )[:12]
+        if recientes:
+            for r in recientes:
+                st.caption(f"{r['node_id']} · Ronda {r['numero_ronda']}")
+        else:
+            st.caption("Sin actividad registrada.")
+
+
+# ── configuración ─────────────────────────────────────────────────────────────
+
+def vista_configurar() -> None:
+    st.title("Nuevo entrenamiento federado")
+    st.caption(
+        "Configurá los hiperparámetros del modelo, el presupuesto de privacidad "
+        "y los nodos que participarán en este entrenamiento."
+    )
+
+    if "new_run_id" not in st.session_state:
+        st.session_state["new_run_id"] = f"run_{uuid.uuid4().hex[:12]}"
+
+    col_l, col_r = st.columns([11, 9])
+
+    with col_l:
+        st.markdown("### 1 · Identificación")
+        nombre = st.text_input(
+            "Nombre del entrenamiento",
+            value="Federado FedAvg",
+        )
+        st.text_input(
+            "Identificador único (run_id)",
+            value=st.session_state["new_run_id"],
+            disabled=True,
+            help="Generado automáticamente al cargar la página.",
+        )
+        st.text_area(
+            "Descripción (opcional)",
+            placeholder="Descripción breve del objetivo de esta corrida…",
+            height=72,
+        )
+
+        st.markdown("### 2 · Hiperparámetros del modelo")
+        h1, h2 = st.columns(2)
+        rondas = h1.number_input("Rondas federadas", 1, 100, 30)
+        lr     = h2.number_input("Tasa de aprendizaje", 1e-4, 1e-1, 1e-3, format="%.4f")
+        h3, h4 = st.columns(2)
+        batch  = h3.selectbox("Tamaño de batch", [32, 64, 128, 256], index=1)
+        epochs = h4.number_input("Épocas locales por ronda", 1, 5, 1)
+
+    with col_r:
+        st.markdown("### 3 · Privacidad diferencial")
+        usar_dp = st.checkbox("Habilitar privacidad diferencial (DP-SGD)", value=True,
+                              help="Si está deshabilitado, el modelo se entrena sin ruido.")
+        if usar_dp:
+            eps     = st.number_input("Presupuesto ε (máx. 10.0)", 1.0, 10.0, 8.0, 0.5)
+            d1, d2  = st.columns(2)
+            d1.text_input("Delta (δ)", value="1e-5", disabled=True)
+            max_grad = d2.number_input("Norma máxima de gradiente", 0.1, 10.0, 1.0)
+            st.text_input(
+                "Multiplicador de ruido (σ)",
+                value="Calculado externamente según el presupuesto ε",
+                disabled=True,
+                help="σ fijo para todo el entrenamiento. Se calcula con scripts/compute_sigma.py.",
+            )
+            st.caption("Mayor σ → más ruido → mejor privacidad, menor precisión.")
+        else:
+            eps = None
+            max_grad = 1.0
+            st.info("El entrenamiento ocurrirá sin privacidad diferencial (sin ruido).")
+
+        st.markdown("### 4 · Nodos participantes")
+        nodos = db.list_nodes()
+        seleccionados = []
+        if nodos:
+            for n in nodos:
+                fp_c = n["fingerprint_certificado"][7:30] + "…"
+                chk = st.checkbox(
+                    f"**{n['node_id']}**  ·  {fp_c}",
+                    value=True, key=f"chk_{n['node_id']}",
+                )
+                if chk:
+                    seleccionados.append(n["node_id"])
+            st.caption(f"{len(seleccionados)} de {len(nodos)} nodos seleccionados")
+        else:
+            st.warning("No hay nodos registrados. Primero registrá nodos en **Gobernanza**.")
+
+    st.markdown("---")
+    b1, _ = st.columns([2, 5])
+    if b1.button("Crear entrenamiento", type="primary", use_container_width=True):
+        hp = {
+            "num_rounds":    int(rondas),
+            "learning_rate": float(lr),
+            "batch_size":    int(batch),
+            "local_epochs":  int(epochs),
+            "max_grad_norm": float(max_grad),
+        }
+        try:
+            run_id = db.create_experiment(
+                nombre=nombre,
+                hiperparametros=hp,
+                presupuesto_epsilon=float(eps) if usar_dp and eps else 10.0,
+                run_id=st.session_state["new_run_id"],
+            )
+            st.success(f"Entrenamiento creado: **{run_id}**. Inicialo desde **Monitoreo**.")
+            del st.session_state["new_run_id"]
+            st.rerun()
+        except Exception as exc:
+            st.error(f"No se pudo crear: {exc}")
+
+    # lista de entrenamientos configurados pendientes
+    cfg_list = [e for e in db.list_experiments() if e["estado"] == "configurado"]
+    if cfg_list:
+        st.markdown("---")
+        st.subheader("Pendientes de ejecución")
+        filas = []
+        for e in cfg_list:
+            hp = _hp(e)
+            filas.append({
+                "Nombre": e.get("nombre", "—"),
+                "run_id": e["run_id"],
+                "Rondas": hp.get("num_rounds", "—"),
+                "ε": e.get("presupuesto_epsilon", "—"),
+            })
+        st.dataframe(pd.DataFrame(filas), use_container_width=True, hide_index=True)
+
+
+# ── router y sidebar ─────────────────────────────────────────────────────────
+
 if "usuario" not in st.session_state:
-    vista_login(); st.stop()
+    vista_login()
+    st.stop()
+
 if st.session_state.get("must_change"):
-    vista_cambio_password(); st.stop()
+    vista_cambio_password()
+    st.stop()
 
 rol = st.session_state["rol"]
-st.sidebar.success(f"👤 {st.session_state['usuario']}  ·  {rol}")
-if st.sidebar.button("Cerrar sesión"):
-    st.session_state.clear(); st.rerun()
 
-opciones = ["Monitoreo"]
-if rol == "operador":
-    opciones += ["Configurar entrenamiento", "Gobernanza de nodos", "Control"]
-vista = st.sidebar.radio("Vista", opciones)
-{"Monitoreo": vista_monitoreo, "Configurar entrenamiento": vista_configurar,
- "Gobernanza de nodos": vista_nodos, "Control": vista_control}[vista]()
+# página activa (persistida en session_state)
+if "page" not in st.session_state:
+    st.session_state["page"] = "Monitoreo"
+
+PAGINAS = {
+    "Monitoreo":     vista_monitoreo,
+    "Configuración": vista_configurar,
+    "Gobernanza":    vista_nodos,
+}
+PAGINAS_AUDITOR = {"Monitoreo": vista_monitoreo}
+paginas_visibles = PAGINAS if rol == "operador" else PAGINAS_AUDITOR
+
+# sidebar
+with st.sidebar:
+    st.markdown("## 🅰 Plataforma")
+    st.caption("Aprendizaje federado con privacidad diferencial")
+    st.markdown("---")
+
+    for nombre, _fn in paginas_visibles.items():
+        is_active = st.session_state["page"] == nombre
+        if st.button(
+            nombre,
+            key=f"nav_{nombre}",
+            use_container_width=True,
+            type="primary" if is_active else "secondary",
+        ):
+            st.session_state["page"] = nombre
+            st.rerun()
+
+    st.markdown("---")
+    st.caption(f"{st.session_state['usuario']}  ·  {rol}")
+    if st.button("Cerrar sesión", use_container_width=True):
+        st.session_state.clear()
+        st.rerun()
+
+# renderizar página activa
+paginas_visibles[st.session_state["page"]]()
