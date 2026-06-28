@@ -1,11 +1,11 @@
-# Datos y modelos (nunca al repo) — salvo el manifiesto de particion
+# Datos y modelos
 data/*
 !data/manifest.json
 *.pth
 *.pt
 *.ckpt
 
-# PKI / certificados — CRÍTICO, nunca subir claves privadas
+# PKI / certificados
 certs/
 *.pem
 *.key
@@ -20,7 +20,7 @@ __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
 
-# Base de métricas (generada)
+# Base de métricas
 *.db
 *.sqlite
 *.sqlite3
@@ -32,6 +32,3 @@ outputs/
 
 # Sistema
 .DS_Store
-
-docs/guion_video.md
-docs/plan_fase6_panel.md
