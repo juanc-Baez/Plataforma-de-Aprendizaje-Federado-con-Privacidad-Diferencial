@@ -13,9 +13,9 @@ Ciclo de vida del experimento (EXPERIMENTS.estado):
   - finalizar_experimento() -> completado al agotar las rondas.
   - detener_experimento(..., fallido) si la federacion aborta.
 
-Seguridad (Camino A): el agregador corre gRPC EN CLARO en la red interna. El mTLS
-X.509 lo termina el sidecar nginx `aggregator_proxy` (ssl_verify_client on). Ver
-docker/nginx/aggregator_proxy.conf.
+Seguridad: el agregador corre gRPC EN CLARO en la red interna. El mTLS
+X.509 lo termina el sidecar nginx `aggregator_proxy` (ssl_verify_client on).
+Ver docker/nginx/aggregator_proxy.conf.
 
 Estado de los campos por ronda en esta etapa:
   - loss_global + metricas por nodo (loss_local, num_samples, participated): SI.

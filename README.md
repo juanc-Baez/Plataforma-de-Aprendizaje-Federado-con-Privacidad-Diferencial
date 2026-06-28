@@ -116,4 +116,3 @@ docker/       Dockerfile.{server,client,dashboard} · docker-compose.yml (+ over
 scripts/      partition.py · compute_sigma.py · train_mono_nodo.py · evaluar_cruzada.py · smoke_dp.py
 docs/         actas (baseline, cruzada, OE4/DP) · plan_fase6_panel.md · guion_video.md · diagrama_clases
 ```
-

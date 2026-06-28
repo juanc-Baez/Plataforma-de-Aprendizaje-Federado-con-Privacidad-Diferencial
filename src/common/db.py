@@ -23,9 +23,9 @@ Estados del experimento (HU-005 AC4 exige distinguirlos):
     detenido_privacidad  -> DETENIDO por presupuesto ε (Experiment.detener(motivo))
     fallido              -> aborto por error
 
-Decision de metrica: problema multi-label desbalanceado donde
-accuracy engaña. Por ronda la metrica PRINCIPAL es `auc_global`; `accuracy_global`
-queda como secundaria (decision "mantener ambas").
+Decision de metrica: problema multi-label desbalanceado donde accuracy engaña.
+Por ronda la metrica PRINCIPAL es `auc_global`; `accuracy_global` queda como
+secundaria (decision "mantener ambas").
 
 Concurrencia: el agregador ESCRIBE y el panel Streamlit LEE en paralelo. WAL
 permite lecturas sin bloquear la escritura.

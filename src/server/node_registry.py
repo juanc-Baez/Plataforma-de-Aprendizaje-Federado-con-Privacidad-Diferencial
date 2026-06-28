@@ -5,11 +5,11 @@ Responsabilidad: registrar la identidad X.509 de cada nodo institucional (HU-002
 guardando la huella (fingerprint) de su certificado para trazabilidad y para
 satisfacer el FK de `node_round_metrics.node_id -> nodes.node_id`.
 
-IMPORTANTE: la AUTENTICACION mTLS en si —la verificacion
-del handshake TLS contra la CA— la TERMINA nginx (`aggregator_proxy`,
-ssl_verify_client on), NO este modulo. Aca solo se registra/da-de-alta la
-identidad. Por eso `autenticar_mtls` del diagrama se materializa en el proxy, no
-en codigo Python: este registry es el lado de gobernanza (padron + huella).
+IMPORTANTE: la AUTENTICACION mTLS en si —la verificacion del handshake TLS contra
+la CA— la TERMINA nginx (`aggregator_proxy`, ssl_verify_client on), NO este modulo.
+Aca solo se registra/da-de-alta la identidad. Por eso `autenticar_mtls` del diagrama
+se materializa en el proxy, no en codigo Python: este registry es el lado de
+gobernanza (padron + huella).
 """
 import logging
 from pathlib import Path
