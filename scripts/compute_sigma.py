@@ -9,7 +9,7 @@ trayectoria de epsilon por ronda de cada cliente (max = epsilon del sistema).
 import sys, json, argparse
 from pathlib import Path
 sys.path.insert(0, "/home/juan/tfg")
-from src.common.dp import cumulative_epsilon, compute_sigma, steps_por_epoca
+from src.common.dp import cumulative_epsilon, compute_sigma_federado, steps_por_epoca
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--budget", type=float, default=8.0)
@@ -33,18 +33,9 @@ for n, sz in sizes.items():
     info[n] = {"n": sz, "q": q, "steps_round": spr, "T_total": spr * args.rounds}
 
 # El peor caso (mayor epsilon a sigma fijo) no es obvio (mas q vs mas pasos).
-# Busqueda binaria de sigma tal que max_cliente epsilon(rounds) = budget.
-def max_eps(sigma):
-    return max(cumulative_epsilon(sigma, info[n]["q"], info[n]["T_total"], args.delta) for n in info)
-
-lo, hi = 0.3, 10.0
-for _ in range(40):
-    mid = (lo + hi) / 2
-    if max_eps(mid) > args.budget:
-        lo = mid
-    else:
-        hi = mid
-sigma = hi
+# Busqueda binaria de sigma tal que max_cliente epsilon(rounds) = budget. Misma
+# funcion que usa el cliente en runtime (src/common/dp.py) -> reproducible.
+sigma = compute_sigma_federado(sizes, args.budget, args.delta, args.rounds, args.batch)
 print(f"==> sigma (noise_multiplier) = {sigma:.4f}\n")
 print("epsilon por cliente al final (rondas={}):".format(args.rounds))
 worst = None

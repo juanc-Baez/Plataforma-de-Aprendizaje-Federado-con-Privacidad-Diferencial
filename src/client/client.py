@@ -1,11 +1,13 @@
 """
-Nodo Flower (FederatedClient) — entrenamiento local sin DP (baseline).
+Nodo Flower (FederatedClient) — entrenamiento local de cada institución.
 
 Implementa NumPyClient:
   - get_parameters: pesos iniciales (init ImageNet preentrenado si cfg.PRETRAINED).
-  - fit: recibe pesos globales, entrena cfg.LOCAL_EPOCHS localmente con DP-SGD en
-    el futuro; hoy SGD/Adam normal con BCEWithLogitsLoss + pos_weight.
-  - evaluate: loss + AUC macro + accuracy sobre el val local (curva por ronda, HU-008).
+  - fit: recibe los pesos globales y entrena cfg.LOCAL_EPOCHS localmente. Si el
+    experimento tiene privacidad diferencial habilitada, entrena con DP-SGD
+    (PrivacyEngine + BatchMemoryManager); si no, con Adam normal. Ambos casos
+    usan BCEWithLogitsLoss + pos_weight.
+  - evaluate: loss + AUC macro + accuracy sobre el val local (curva por ronda).
 
 Desbalance multi-label: se usa pos_weight = n_neg/n_pos por clase (capado) sobre el
 shard local. Sin esto el modelo colapsa a "todo negativo" (recall ~0).
@@ -14,12 +16,11 @@ Lock de GPU (filelock sobre volumen compartido Docker):
   - Adquirir ANTES de mover el modelo a CUDA; liberar DESPUES de vaciar la cache.
   - Sin el lock, los 3 nodos colapsarian los ~6.6 GB utiles de la RTX 4060.
 
-Sprint 2 agregara: PrivacyEngine (Opacus), BatchMemoryManager, accountant de epsilon.
-
 Uso:
     NODE_ID=node_1 SERVER_HOST=aggregator python -m src.client.client
 """
 import argparse
+import json
 import logging
 import math
 import os
@@ -40,7 +41,9 @@ from src.common.dataset import ChestXrayDataset, PATHOLOGIES
 from src.common.metrics import multilabel_report
 from src.common.model import build_model
 from src.common.seed import set_seeds, seed_worker
-from src.common.dp import make_private, cumulative_epsilon, steps_por_epoca, set_finetune_scope
+from src.common.torch_utils import get_device, params_to_numpy, apply_params
+from src.common.dp import (make_private, cumulative_epsilon, steps_por_epoca,
+                           set_finetune_scope, compute_sigma_federado)
 from opacus.utils.batch_memory_manager import BatchMemoryManager
 
 logging.basicConfig(
@@ -53,21 +56,24 @@ log = logging.getLogger(__name__)
 GPU_LOCK  = Path(os.environ.get("GPU_LOCK_PATH", "/tmp/gpu.lock"))
 VAL_SPLIT = 0.1   # fraccion del shard local usada para evaluate()
 
-
-def get_device() -> torch.device:
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    log.warning("CUDA no disponible — entrenando en CPU (lento).")
-    return torch.device("cpu")
+_manifest_sizes_cache: Dict[str, int] | None = None
 
 
-def params_to_numpy(model: nn.Module) -> List[np.ndarray]:
-    return [p.detach().cpu().numpy() for p in model.parameters()]
-
-
-def numpy_to_params(model: nn.Module, params: List[np.ndarray]) -> None:
-    for p, arr in zip(model.parameters(), params):
-        p.data = torch.tensor(arr, dtype=p.dtype)
+def _manifest_train_sizes() -> Dict[str, int]:
+    """Tamanos de TRAIN (post VAL_SPLIT) de TODOS los shards, cacheado. Publico y
+    compartido por los 3 nodos -> cada uno deriva el MISMO sigma sin coordinacion
+    de red (ver dp.compute_sigma_federado). Misma resolucion de ruta que
+    ChestXrayDataset (src/common/dataset.py): data/manifest.json en la raiz del repo.
+    Ajusta por VAL_SPLIT igual que `scripts/compute_sigma.py --val-split` (el cliente
+    entrena DP-SGD solo sobre su porcion de train, no el shard completo)."""
+    global _manifest_sizes_cache
+    if _manifest_sizes_cache is None:
+        data_dir = Path(__file__).resolve().parents[2] / "data"
+        meta = json.loads((data_dir / "manifest.json").read_text())["_meta"]
+        _manifest_sizes_cache = {
+            n: sz - max(1, int(sz * VAL_SPLIT)) for n, sz in meta["sizes"].items()
+        }
+    return _manifest_sizes_cache
 
 
 class FederatedClient(fl.client.NumPyClient):
@@ -138,15 +144,27 @@ class FederatedClient(fl.client.NumPyClient):
         self, parameters: List[np.ndarray], config: Dict
     ) -> Tuple[List[np.ndarray], int, Dict]:
         model = build_model(pretrained=False)   # los pesos llegan del agregador
-        numpy_to_params(model, parameters)
+        apply_params(model, parameters)
         criterion = self._criterion()
 
-        # DP: sigma lo manda el agregador (on_fit_config_fn) para que TODOS usen el mismo.
-        sigma = float(config.get("noise_multiplier", cfg.DP_SIGMA))
-        dp_on = cfg.DP_ENABLED and sigma > 0.0
+        # DP: el agregador decide si esta ronda usa DP para ESTE experimento
+        # (dp_enabled viene de experiments.hiperparametros, no de una env var global).
+        dp_on = bool(config.get("dp_enabled", False))
         max_grad_norm = float(config.get("max_grad_norm", cfg.MAX_GRAD_NORM))
         delta = float(config.get("delta", cfg.TARGET_DELTA))
         server_round = int(config.get("server_round", 1))
+        total_rounds = int(config.get("total_rounds", 1))
+
+        sigma = float(config.get("noise_multiplier", 0.0))
+        if dp_on and sigma <= 0.0:
+            # Sin sigma fijo explicito (override manual via TFG_DP_SIGMA, p.ej.
+            # para reproducir una corrida anterior): derivarlo del presupuesto
+            # de ESTE experimento.
+            # Deterministico -> los 3 nodos calculan el MISMO sigma sin coordinarse
+            # (leen el mismo manifest publico). Misma formula que scripts/compute_sigma.py.
+            presupuesto = float(config.get("presupuesto_epsilon", cfg.PRESUPUESTO_EPS))
+            sigma = compute_sigma_federado(
+                _manifest_train_sizes(), presupuesto, delta, total_rounds, cfg.BATCH_SIZE)
 
         lr = self._lr_for_round(config)
         if dp_on and cfg.DP_PARTIAL:
@@ -217,7 +235,7 @@ class FederatedClient(fl.client.NumPyClient):
             updated_params = params_to_numpy(model)  # pesos a CPU antes de soltar
             model.cpu()
             torch.cuda.empty_cache()
-            # Acta §3: tiempo de entrenamiento y VRAM pico por nodo/ronda.
+            # Tiempo de entrenamiento y VRAM pico por nodo/ronda (util para diagnostico).
             log.info("%s: fit OK | loss=%.4f | lr=%.2e | epochs=%d | batch=%d | t=%.1fs | VRAM_pico=%.2fGB%s",
                      self.node_id, avg_loss, lr, cfg.LOCAL_EPOCHS, cfg.BATCH_SIZE, train_time, peak_vram,
                      f" | eps={epsilon_local:.3f}" if epsilon_local is not None else "")
@@ -225,6 +243,7 @@ class FederatedClient(fl.client.NumPyClient):
         metrics = {"loss": avg_loss, "node_id": self.node_id}
         if epsilon_local is not None:
             metrics["epsilon_local"] = float(epsilon_local)
+            metrics["sigma"] = float(sigma)   # el server persiste el sigma REAL aplicado
         return updated_params, len(self.train_loader.dataset), metrics
 
     # ------------------------------------------------------------------
@@ -232,7 +251,7 @@ class FederatedClient(fl.client.NumPyClient):
         self, parameters: List[np.ndarray], config: Dict
     ) -> Tuple[float, int, Dict]:
         model = build_model(pretrained=False)
-        numpy_to_params(model, parameters)
+        apply_params(model, parameters)
         criterion = self._criterion()
 
         ys: List[np.ndarray] = []
@@ -254,7 +273,7 @@ class FederatedClient(fl.client.NumPyClient):
             torch.cuda.empty_cache()
 
         avg_loss = total_loss / max(n_batches, 1)
-        # AUC macro + accuracy sobre el val local -> el agregador los promedia por ronda (HU-008).
+        # AUC macro + accuracy sobre el val local -> el agregador los promedia por ronda.
         rep = multilabel_report(np.concatenate(ys), np.concatenate(ps), PATHOLOGIES)
         auc = rep["auc_macro"] if rep["auc_macro"] is not None else 0.0
         acc = rep["accuracy"]
@@ -264,17 +283,17 @@ class FederatedClient(fl.client.NumPyClient):
         }
 
 
-def main(node_id: str, server_host: str, server_port: int) -> None:
-    set_seeds(cfg.SEED)  # Acta §1.1: reproducibilidad ANTES de construir modelo/loaders
+def main(node_id: str, server_host: str, server_port: int, daemon: bool = False) -> None:
+    set_seeds(cfg.SEED)  # fijar reproducibilidad ANTES de construir modelo/loaders
     log.info("%s: semillas fijadas (seed=%d) | pretrained=%s | local_epochs=%d | lr=%s",
              node_id, cfg.SEED, cfg.PRETRAINED, cfg.LOCAL_EPOCHS, cfg.LR)
-    # Camino A: el cliente Flower conecta en CLARO a su sidecar nginx local
-    # (node_X_proxy). Ese sidecar inicia mTLS presentando el certificado X.509 del
-    # nodo al gateway del agregador, que lo valida contra la CA. La seguridad de
-    # transporte vive en los proxies, no en Flower. Ver docker/nginx/node_proxy.conf.
+    # El cliente Flower conecta en CLARO a su sidecar nginx local (node_X_proxy).
+    # Ese sidecar inicia mTLS presentando el certificado X.509 del nodo al gateway
+    # del agregador, que lo valida contra la CA. La seguridad de transporte vive
+    # en los proxies, no en Flower. Ver docker/nginx/node_proxy.conf.
     client = FederatedClient(node_id)  # carga el shard una sola vez (no se reconstruye en reintentos)
-    log.info("%s: conectando a %s:%d (gRPC interno -> sidecar mTLS).",
-             node_id, server_host, server_port)
+    log.info("%s: conectando a %s:%d (gRPC interno -> sidecar mTLS)%s.",
+             node_id, server_host, server_port, " | modo daemon" if daemon else "")
     # Retry/backoff: en modo DAEMON el agregador levanta Flower on-demand (cuando el panel
     # marca solicitar_inicio); hasta entonces nginx devuelve 502. Sin reintento los nodos
     # moririan al arrancar. Espera al server con backoff hasta TFG_CONNECT_MAX_WAIT.
@@ -287,7 +306,14 @@ def main(node_id: str, server_host: str, server_port: int) -> None:
                 client=client.to_client(),
                 insecure=True,
             )
-            return  # la federacion termino normalmente
+            if not daemon:
+                return  # modo one-shot (baseline/DP CLI): una federacion y listo, NO romper
+            # Modo daemon: el agregador puede atender OTRO experimento mas adelante
+            # (mismo patron reactivo del lado servidor). Sin este loop, el proceso
+            # terminaba tras la primera federacion y el contenedor moria (exit 0),
+            # dejando al agregador esperando clientes que ya no existen.
+            log.info("%s: federación finalizada. Esperando la próxima corrida (daemon).", node_id)
+            delay, total = 2.0, 0.0   # backoff fresco para la proxima espera
         except Exception as exc:
             if total >= max_wait:
                 log.error("%s: no se pudo conectar tras %.0fs: %s", node_id, total, exc)
@@ -304,5 +330,9 @@ if __name__ == "__main__":
     parser.add_argument("--node-id",     type=str, default=os.environ.get("NODE_ID", "node_1"))
     parser.add_argument("--server-host", type=str, default=os.environ.get("SERVER_HOST", "localhost"))
     parser.add_argument("--server-port", type=int, default=int(os.environ.get("SERVER_PORT", "8080")))
+    parser.add_argument("--daemon", action="store_true",
+                        default=os.environ.get("TFG_CLIENT_DAEMON", "0").strip().lower()
+                                not in ("0", "false", "no", ""),
+                        help="Reintenta conectar tras cada federacion (simetrico a Aggregator --daemon)")
     args = parser.parse_args()
-    main(args.node_id, args.server_host, args.server_port)
+    main(args.node_id, args.server_host, args.server_port, args.daemon)

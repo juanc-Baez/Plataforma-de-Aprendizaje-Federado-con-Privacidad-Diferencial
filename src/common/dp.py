@@ -53,6 +53,35 @@ def compute_sigma(budget_epsilon: float, delta: float, sample_rate: float,
     ))
 
 
+def compute_sigma_federado(shard_sizes: dict, budget_epsilon: float, delta: float,
+                           rounds: int, batch_size: int) -> float:
+    """sigma FIJO tal que el cliente PEOR CASO (mayor q=batch/n, shard mas chico)
+    alcanza budget_epsilon en `rounds` rondas. Busqueda binaria sobre sigma (misma
+    logica que scripts/compute_sigma.py, extraida aca para que el cliente pueda
+    derivar el MISMO sigma en runtime sin coordinacion de red: todos los nodos leen
+    el mismo manifest publico (shard_sizes = manifest['_meta']['sizes'], sizes de
+    TODOS los nodos, no solo el propio) y son deterministas -> mismo resultado.
+
+    shard_sizes: {node_id: n_train} de todos los nodos del consorcio."""
+    info = {
+        n: (batch_size / sz, steps_por_epoca(sz, batch_size) * rounds)
+        for n, sz in shard_sizes.items()
+    }
+
+    def max_eps(sigma: float) -> float:
+        return max(cumulative_epsilon(sigma, q, total_steps, delta)
+                   for q, total_steps in info.values())
+
+    lo, hi = 0.3, 10.0
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        if max_eps(mid) > budget_epsilon:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
 def set_finetune_scope(model) -> int:
     """DP transfer learning (Tramer & Boneh 2021, De 2022): congela el backbone
     (convs ImageNet) y deja entrenable SOLO la cabeza (fc) + los parametros affine de

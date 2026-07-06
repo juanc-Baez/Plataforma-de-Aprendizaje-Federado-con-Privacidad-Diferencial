@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Entrena un modelo MONO-NODO por cada shard, para la evaluacion cruzada de OE4 (P2:
-costo del aislamiento). Cada modelo ve SOLO los datos de su nodo -> mide cuanto cae
-fuera de su distribucion vs el federado (que ve los tres).
+Entrena un modelo MONO-NODO por cada shard, para medir el costo del aislamiento.
+Cada modelo ve SOLO los datos de su nodo -> mide cuanto cae fuera de su
+distribucion vs el federado (que ve los tres).
 
 Receta IDENTICA al baseline federado (unica diferencia = aislamiento, no la receta):
   build_model(pretrained=True) ResNet-18 GroupNorm 1-canal | Adam LR=1e-3 cosine |

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Evaluacion cruzada de OE4 (P2: costo del aislamiento, valor de la federacion).
+Evaluacion cruzada: costo del aislamiento vs. valor de la federacion.
 
 Matriz: 4 modelos x 4 test sets.
   modelos  = {solo_node_1, solo_node_2, solo_node_3, federado_sinDP}
@@ -8,7 +8,8 @@ Matriz: 4 modelos x 4 test sets.
 
 Lo que demuestra:
   - cada mono-nodo rinde alto en SU test (diagonal, in-distribution) y cae fuera (out).
-    Esa caida = sesgo del aislamiento (P2, Zech 2018 / Yu 2022 con datos propios).
+    Esa caida es el sesgo del aislamiento: un modelo entrenado con datos de una sola
+    institucion generaliza mal a poblaciones distintas (Zech 2018 / Yu 2022).
   - el federado rinde mas parejo sobre todas las distribuciones (sin desplome out).
     Esa es la generalizacion que aporta la diversidad.
 Metrica clave: caida out-dist de cada mono vs la del federado (comparacion RELATIVA,
@@ -103,7 +104,7 @@ fed_por_nodo = {t: round(auc("federado_sinDP", t),4) for t in ["test_node_1","te
 fed_vals = list(fed_por_nodo.values())
 
 # Lift de la federacion: cuanto sube el federado vs el mono EN EL TEST PROPIO de cada nodo.
-# (el headline de P2: la federacion supera al aislamiento incluso en la cancha de cada nodo)
+# (el hallazgo clave: la federacion supera al aislamiento incluso en la cancha de cada nodo)
 lift_federacion = {}
 for m, own in mono_map.items():
     lift_federacion[own] = round(auc("federado_sinDP", own) - auc(m, own), 4)
@@ -158,7 +159,7 @@ analisis["por_patologia_hogar"] = por_patologia_hogar
 print("\n=== ANALISIS ===")
 print(f"  mono in-dist promedio : {analisis['mono_in_dist_promedio']}")
 print(f"  mono out-dist promedio: {analisis['mono_out_dist_promedio']}")
-print(f"  CAIDA por aislamiento : {analisis['caida_aislamiento_promedio']}  (P2: esto es el sesgo del aislamiento)")
+print(f"  CAIDA por aislamiento : {analisis['caida_aislamiento_promedio']}  (sesgo del aislamiento)")
 print(f"  federado por nodo     : {fed_por_nodo} (spread {analisis['federado_spread']})")
 print(f"  federado test global  : {analisis['federado_test_global']}")
 

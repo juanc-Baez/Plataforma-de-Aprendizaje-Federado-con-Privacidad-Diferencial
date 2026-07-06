@@ -3,8 +3,8 @@ Panel de operación y monitoreo — Plataforma FL con Privacidad Diferencial.
 """
 import hashlib
 import json
-import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -15,6 +15,7 @@ import streamlit as st
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from src.common import db, auth  # noqa: E402
+from src.common.db import MetricsRepository  # noqa: E402
 
 OUT = Path(__file__).resolve().parents[2] / "outputs"
 
@@ -37,7 +38,7 @@ footer                            {visibility:hidden;}
 </style>
 """, unsafe_allow_html=True)
 
-db.init_db()
+repo = MetricsRepository()   # __init__ llama a init_db() (idempotente)
 auth.seed_operador_inicial()
 
 
@@ -56,14 +57,6 @@ def _cross() -> dict | None:
         if p.exists():
             return json.loads(p.read_text())
     return None
-
-
-def _hp(exp: dict) -> dict:
-    """Deserializa hiperparametros si llega como string (list_experiments no lo hace)."""
-    hp = exp.get("hiperparametros", {})
-    if isinstance(hp, str):
-        hp = json.loads(hp or "{}")
-    return hp
 
 
 def _estado_color(estado: str) -> str:
@@ -129,7 +122,7 @@ def vista_login() -> None:
                         st.rerun()
                     else:
                         st.error(r.error)
-        st.caption("Primer ingreso: usuario `operador` · contraseña `Cambiar123!`")
+        st.caption("Primer ingreso: usuario `operador` · contraseña `Operador123!`")
 
 
 def vista_cambio_password() -> None:
@@ -157,7 +150,7 @@ def vista_cambio_password() -> None:
 
 def vista_monitoreo() -> None:
     rol = st.session_state["rol"]
-    exps = db.list_experiments()
+    exps = repo.listar_experimentos()
     if not exps:
         st.title("Monitoreo")
         st.info("No hay entrenamientos registrados aún. Creá uno desde **Configuración**.")
@@ -174,21 +167,21 @@ def vista_monitoreo() -> None:
         st.caption("ENTRENAMIENTO ACTIVO")
         sel = st.selectbox("run", list(labels), label_visibility="collapsed")
         run_id = labels[sel]
-        exp = db.get_experiment(run_id)
+        exp = repo.obtener_experimento(run_id)
         _badge(exp["estado"])
-        rounds_prev = db.get_rounds(run_id)
-        total_r = int(_hp(exp).get("num_rounds") or 0)
+        rounds_prev = repo.obtener_rondas(run_id)
+        total_r = int(exp["hiperparametros"].get("num_rounds") or 0)
         if rounds_prev:
             st.caption(f"Ronda {len(rounds_prev)} / {total_r or '?'}")
         eps_p = exp.get("presupuesto_epsilon")
         if eps_p:
             st.caption(f"Presupuesto ε: {eps_p:.1f}")
 
-    exp        = db.get_experiment(run_id)
-    rounds     = db.get_rounds(run_id)
-    node_mets  = db.get_node_metrics(run_id)
-    ev         = db.get_evaluation(run_id)
-    nodos_all  = db.list_nodes()
+    exp        = repo.obtener_experimento(run_id)
+    rounds     = repo.obtener_rondas(run_id)
+    node_mets  = repo.obtener_metricas_nodo(run_id)
+    ev         = repo.obtener_evaluacion(run_id)
+    nodos_all  = repo.listar_nodos()
     estado     = exp["estado"]
     presupuesto = float(exp.get("presupuesto_epsilon") or 10.0)
     es_dp      = exp.get("noise_multiplier") is not None
@@ -207,17 +200,32 @@ def vista_monitoreo() -> None:
             st.rerun()
 
     if rol == "operador":
-        b1, b2, _ = st.columns([1, 1, 4])
+        b1, b2, b3 = st.columns([1, 1, 3])
         if b1.button("Iniciar", disabled=estado != "configurado",
                      use_container_width=True, type="primary"):
-            db.solicitar_inicio(run_id)
+            repo.solicitar_inicio(run_id)
             st.success("Inicio solicitado. El sistema lo ejecutará en segundos.")
             st.rerun()
         if b2.button("Detener", disabled=estado != "en_curso",
                      use_container_width=True):
-            db.solicitar_detencion(run_id)
+            repo.solicitar_detencion(run_id)
             st.warning("Detención solicitada.")
             st.rerun()
+    else:
+        b3 = st   # auditor: sin Iniciar/Detener, el botón de exportar usa el ancho normal
+
+    if rounds:
+        # Exportación del historial de ESTE experimento como .db autocontenido.
+        with tempfile.TemporaryDirectory() as tmp:
+            hist_path = repo.exportar_historial(run_id, dest=Path(tmp) / f"{run_id}.db")
+            b3.download_button(
+                "Exportar historial (.db)",
+                hist_path.read_bytes(),
+                file_name=hist_path.name,
+                use_container_width=True,
+            )
+        if estado not in ("completado", "detenido_privacidad", "detenido_operador"):
+            st.caption("El entrenamiento no finalizó: el historial exportado es parcial.")
 
     if exp.get("motivo_finalizacion"):
         st.error(f"Motivo de finalización: {exp['motivo_finalizacion']}")
@@ -242,7 +250,7 @@ def vista_monitoreo() -> None:
             ultima_loss = float(loss_s.iloc[-1])
             if len(loss_s) >= 2:
                 delta_loss = ultima_loss - float(loss_s.iloc[-2])
-        eps_s = df_r["epsilon_acumulado"].dropna()
+        eps_s = df_r["epsilon_accumulated"].dropna()
         if not eps_s.empty:
             eps_actual = float(eps_s.iloc[-1])
         if rounds:
@@ -327,7 +335,7 @@ def vista_monitoreo() -> None:
             with st.expander("Ver tabla de rondas"):
                 cols_show = [c for c in
                              ["numero_ronda", "auc_global", "loss_global",
-                              "epsilon_acumulado", "estado"]
+                              "epsilon_accumulated", "estado"]
                              if c in df_r.columns or c == "numero_ronda"]
                 st.dataframe(
                     df_r.reset_index()[cols_show],
@@ -337,8 +345,8 @@ def vista_monitoreo() -> None:
     # TAB 2: Privacidad
     with tab_dp:
         eps_rows = [
-            {"ronda": r["numero_ronda"], "ε acumulado": r["epsilon_acumulado"]}
-            for r in rounds if r.get("epsilon_acumulado") is not None
+            {"ronda": r["numero_ronda"], "ε acumulado": r["epsilon_accumulated"]}
+            for r in rounds if r.get("epsilon_accumulated") is not None
         ]
         if not es_dp or not eps_rows:
             st.info("Este entrenamiento no utiliza privacidad diferencial.")
@@ -383,7 +391,7 @@ def vista_monitoreo() -> None:
                     st.metric("Consumido", f"{eps_actual:.3f} / {presupuesto:.1f}")
                     st.progress(min(pct / 100, 1.0))
                     rondas_hechas = len(eps_rows)
-                    total_rondas = int(_hp(exp).get("num_rounds") or rondas_hechas)
+                    total_rondas = int(exp["hiperparametros"].get("num_rounds") or rondas_hechas)
                     restantes = max(0, total_rondas - rondas_hechas)
                     st.caption(f"{pct:.1f}% del presupuesto")
                     st.caption(f"{restantes} rondas restantes")
@@ -461,35 +469,27 @@ def vista_monitoreo() -> None:
             )
 
     # TAB 4: Evaluación del modelo
+    # Patrón reactivo (igual que Iniciar/Detener): el panel NUNCA orquesta Docker.
+    # Marca solicitar_evaluacion; el servicio evaluador (--daemon) lo consume y evalúa.
+    ESTADOS_EVALUABLES = (db.ESTADO_COMPLETADO, db.ESTADO_DETENIDO_PRIVACIDAD,
+                         db.ESTADO_DETENIDO_OPERADOR)
     with tab_eval:
         if not ev:
-            st.info(
-                "La evaluación del modelo se ejecuta una vez finalizado el entrenamiento."
-            )
-            if st.button("Ejecutar evaluador", type="primary", use_container_width=True):
-                with st.spinner("Evaluando modelo en test global..."):
-                    try:
-                        result = subprocess.run(
-                            [
-                                "/usr/bin/docker", "compose",
-                                "-f", "/app/docker/docker-compose.yml",
-                                "run", "--rm", "evaluator"
-                            ],
-                            cwd="/app",
-                            capture_output=True,
-                            text=True,
-                            timeout=3600,
-                        )
-                        if result.returncode == 0:
-                            st.success("Evaluación completada. Refrescando...")
-                            time.sleep(2)
-                            st.rerun()
-                        else:
-                            st.error(f"Error: {result.stderr[-500:] if result.stderr else 'desconocido'}")
-                    except subprocess.TimeoutExpired:
-                        st.error("Timeout (1 hora).")
-                    except Exception as e:
-                        st.error(f"Error: {e}")
+            if estado not in ESTADOS_EVALUABLES:
+                st.info("La evaluación estará disponible cuando el entrenamiento finalice.")
+            elif exp.get("solicitar_evaluacion"):
+                st.info(
+                    "Evaluación en cola. El servicio evaluador la tomará en breve; "
+                    "este panel se actualiza automáticamente."
+                )
+                if st.button("Refrescar", key="refrescar_eval"):
+                    st.rerun()
+            else:
+                st.info("El entrenamiento finalizó. Podés solicitar la evaluación sobre el test global.")
+                if st.button("Solicitar evaluación", type="primary", use_container_width=True):
+                    repo.solicitar_evaluacion(run_id)
+                    st.success("Evaluación solicitada.")
+                    st.rerun()
         else:
             auc_pp = ev.get("auc_por_patologia") or {}
 
@@ -592,13 +592,13 @@ def vista_nodos() -> None:
         "certificadora del consorcio."
     )
 
-    nodos = db.list_nodes()
-    exps  = db.list_experiments()
+    nodos = repo.listar_nodos()
+    exps  = repo.listar_experimentos()
     all_rounds: list = []
     all_nm:    list = []
     for e in exps:
-        all_rounds += db.get_rounds(e["run_id"])
-        all_nm     += db.get_node_metrics(e["run_id"])
+        all_rounds += repo.obtener_rondas(e["run_id"])
+        all_nm     += repo.obtener_metricas_nodo(e["run_id"])
 
     # ── acciones ──────────────────────────────────────────────────────────────
     col_btns = st.columns([2, 2, 2, 4])
@@ -696,7 +696,7 @@ def vista_nodos() -> None:
                 else:
                     huella = "SHA256:" + hashlib.sha256(cert.read()).hexdigest()
                     try:
-                        db.register_node(node_id_in.strip(), huella)
+                        repo.registrar_nodo(node_id_in.strip(), huella)
                         st.success(f"Nodo **{node_id_in}** registrado.")
                         st.session_state["show_alta"] = False
                         st.rerun()
@@ -782,7 +782,7 @@ def vista_configurar() -> None:
             st.info("El entrenamiento ocurrirá sin privacidad diferencial (sin ruido).")
 
         st.markdown("### 4 · Nodos participantes")
-        nodos = db.list_nodes()
+        nodos = repo.listar_nodos()
         seleccionados = []
         if nodos:
             for n in nodos:
@@ -806,9 +806,11 @@ def vista_configurar() -> None:
             "batch_size":    int(batch),
             "local_epochs":  int(epochs),
             "max_grad_norm": float(max_grad),
+            "dp_enabled":    bool(usar_dp),
+            "delta":         1e-5,
         }
         try:
-            run_id = db.create_experiment(
+            run_id = repo.guardar_experimento(
                 nombre=nombre,
                 hiperparametros=hp,
                 presupuesto_epsilon=float(eps) if usar_dp and eps else 10.0,
@@ -821,13 +823,13 @@ def vista_configurar() -> None:
             st.error(f"No se pudo crear: {exc}")
 
     # lista de entrenamientos configurados pendientes
-    cfg_list = [e for e in db.list_experiments() if e["estado"] == "configurado"]
+    cfg_list = [e for e in repo.listar_experimentos() if e["estado"] == "configurado"]
     if cfg_list:
         st.markdown("---")
         st.subheader("Pendientes de ejecución")
         filas = []
         for e in cfg_list:
-            hp = _hp(e)
+            hp = e["hiperparametros"]
             filas.append({
                 "Nombre": e.get("nombre", "—"),
                 "run_id": e["run_id"],

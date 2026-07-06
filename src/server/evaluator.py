@@ -1,16 +1,15 @@
 """
-ModelEvaluator (clase del diagrama de clases) — evaluación final sobre el test.
+ModelEvaluator — evaluación final del modelo federado sobre el test global.
 
-Responsabilidad (HU-011 + Acta de Baseline §2): tomar el modelo global final,
-evaluarlo sobre el conjunto de test GLOBAL de ChestX-ray14 y reportar AUC macro,
-**AUC por patología**, accuracy, precision/recall/F1 y la pérdida; exportar los
-pesos a .pth + metadatos; y persistir el resultado en MODEL_EVALUATIONS.
+Toma el modelo global final, lo evalúa sobre el conjunto de test GLOBAL de
+ChestX-ray14 y reporta AUC macro, AUC por patología, accuracy,
+precision/recall/F1 y la pérdida; exporta los pesos a .pth + metadatos; y
+persiste el resultado en MODEL_EVALUATIONS.
 
-Ejecución (Camino pragmático): el agregador (imagen liviana, sin torch) guarda los
-parámetros del modelo final como .npz en el volumen de modelos. Este evaluador
-corre en la imagen del CLIENTE (que ya tiene torch + el dataset) y levanta ese
-.npz. Conceptualmente es la responsabilidad de evaluación del agregador
-(`Aggregator ..> ModelEvaluator`), ejecutada como paso final.
+El agregador (imagen liviana, sin torch) guarda los parámetros del modelo
+final como .npz en el volumen de modelos. Este evaluador corre en la imagen
+del cliente (que ya tiene torch + el dataset) y levanta ese .npz para hacer
+la inferencia — evita duplicar la imagen pesada solo para evaluar.
 
 Uso (post-federación):
     docker compose -f docker/docker-compose.yml run --rm evaluator
@@ -18,6 +17,7 @@ Uso (post-federación):
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Dict, List
 
@@ -33,6 +33,7 @@ from src.common.db import MetricsRepository
 from src.common.metrics import multilabel_report
 from src.common.model import build_model
 from src.common.seed import set_seeds, seed_worker
+from src.common.torch_utils import get_device, apply_params
 
 logging.basicConfig(
     level=logging.INFO,
@@ -46,26 +47,14 @@ MODELS_DIR = Path(os.environ.get("TFG_MODELS_DIR", "/app/models"))
 ARQUITECTURA = "ResNet-18 (GroupNorm, 1 canal, 14 salidas)"
 
 
-def get_device() -> torch.device:
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    log.warning("CUDA no disponible — evaluando en CPU (lento).")
-    return torch.device("cpu")
-
-
 def _load_params_npz(path: Path) -> List[np.ndarray]:
     """Levanta los parámetros del modelo final en el orden de model.parameters()."""
     npz = np.load(path)
     return [npz[k] for k in sorted(npz.files)]  # claves p00000, p00001, ... ordenadas
 
 
-def _apply_params(model: nn.Module, params: List[np.ndarray]) -> None:
-    for p, arr in zip(model.parameters(), params):
-        p.data = torch.tensor(arr, dtype=p.dtype)
-
-
 class ModelEvaluator:
-    """Evalúa el modelo final sobre el test y persiste la evaluación (HU-011)."""
+    """Evalúa el modelo final sobre el test y persiste la evaluación."""
 
     def __init__(self, repo: MetricsRepository, model: nn.Module,
                  test_loader: DataLoader, device: torch.device):
@@ -128,34 +117,44 @@ def _resolver_run_id() -> str:
     raise SystemExit("No hay experimento terminal para evaluar. Corré la federación primero.")
 
 
-def _imprimir_resumen_acta(run_id: str, rep: Dict, seed: int, pth: Path, n_params: int) -> None:
+def _resolver_run_id_daemon(repo: MetricsRepository, poll: float) -> str:
+    """Espera (bloqueante) a que el panel marque solicitar_evaluacion=1 sobre un
+    experimento terminal (mismo patron reactivo que Aggregator --daemon)."""
+    log.info("Evaluador en MODO DAEMON: esperando ordenes de evaluacion del panel (poll=%.1fs).", poll)
+    while True:
+        exp = repo.obtener_evaluacion_pendiente()
+        if exp is None:
+            time.sleep(poll)
+            continue
+        run_id = exp["run_id"]
+        if not repo.consumir_evaluacion(run_id):
+            continue  # otro proceso tomo la orden (consumo atomico, sin doble disparo)
+        return run_id
+
+
+def _imprimir_resumen(run_id: str, rep: Dict, seed: int, pth: Path, n_params: int) -> None:
     print("\n" + "=" * 70)
-    print(f"  ACTA DE BASELINE — run_id={run_id} | seed={seed} | N_test={rep['n_test']}")
+    print(f"  EVALUACIÓN DEL MODELO — run_id={run_id} | seed={seed} | N_test={rep['n_test']}")
     print("=" * 70)
-    print("\n[§2.1 Métricas globales sobre el test]")
+    print("\n[Métricas globales sobre el test]")
     print(f"  AUC global (macro)  : {rep['auc_macro']:.4f}")
     print(f"  Accuracy global     : {rep['accuracy']:.4f}")
     print(f"  Precision global    : {rep['precision_macro']:.4f}")
     print(f"  Recall global       : {rep['recall_macro']:.4f}")
     print(f"  F1 global           : {rep['f1_macro']:.4f}")
     print(f"  Loss global final   : {rep['loss']:.4f}")
-    print("\n[§2.2 AUC por patología | positivos en test]")
+    print("\n[AUC por patología | positivos en test]")
     for p in PATHOLOGIES:
         auc = rep["auc_per_pathology"][p]
         auc_s = f"{auc:.4f}" if auc is not None else "  n/d "
         print(f"  {p:20s}  AUC={auc_s}   positivos={rep['positives_per_pathology'][p]}")
-    print(f"\n[§4 Artefactos]  pesos={pth}  ({n_params:,} parámetros)")
+    print(f"\n[Artefactos]  pesos={pth}  ({n_params:,} parámetros)")
     print("=" * 70 + "\n")
 
 
-def main() -> None:
-    seed = int(os.environ.get("TFG_SEED", "42"))
-    # Etiqueta de condicion para el nombre del artefacto (baseline_sinDP / federado_DP_eps8 / ...)
-    model_tag = os.environ.get("TFG_MODEL_TAG", "baseline_sinDP")
-    set_seeds(seed)
-    repo = MetricsRepository()
-
-    run_id = _resolver_run_id()
+def _evaluar_run(repo: MetricsRepository, run_id: str, seed: int, model_tag: str) -> None:
+    """Evalua UN experimento terminal sobre el test global y persiste el resultado.
+    Compartido por el modo one-shot (CLI directo) y el modo daemon (reactivo)."""
     npz_path = MODELS_DIR / f"{run_id}_params.npz"
     if not npz_path.exists():
         raise SystemExit(f"No se encontró el modelo final: {npz_path}")
@@ -163,7 +162,7 @@ def main() -> None:
 
     device = get_device()
     model = build_model(pretrained=False)  # se sobrescribe con los pesos entrenados
-    _apply_params(model, _load_params_npz(npz_path))
+    apply_params(model, _load_params_npz(npz_path))
 
     test_ds = ChestXrayDataset("test")
     loader = DataLoader(
@@ -182,7 +181,7 @@ def main() -> None:
     n_params = evaluator.exportar_pesos(pth)
     evaluator.persistir(run_id, rep, str(pth), n_params)
 
-    # Sidecar de metadatos (HU-011 AC2: pesos + metadatos).
+    # Sidecar de metadatos junto a los pesos (arquitectura, métricas, run_id de origen).
     meta = {
         "run_id": run_id, "seed": seed, "arquitectura": ARQUITECTURA,
         "num_parametros": n_params, "weights_path": str(pth),
@@ -195,9 +194,38 @@ def main() -> None:
     (MODELS_DIR / f"modelo_{model_tag}_seed{seed}.meta.json").write_text(
         json.dumps(meta, indent=2, ensure_ascii=False))
 
-    _imprimir_resumen_acta(run_id, rep, seed, pth, n_params)
+    _imprimir_resumen(run_id, rep, seed, pth, n_params)
     log.info("Evaluación persistida en MODEL_EVALUATIONS para run_id='%s'.", run_id)
 
 
+def main(daemon: bool = False, poll: float = 5.0) -> None:
+    seed = int(os.environ.get("TFG_SEED", "42"))
+    # Etiqueta de condicion para el nombre del artefacto (baseline_sinDP / federado_DP_eps8 / ...)
+    model_tag = os.environ.get("TFG_MODEL_TAG", "baseline_sinDP")
+    set_seeds(seed)
+    repo = MetricsRepository()
+
+    if not daemon:
+        # Modo one-shot (CLI / corridas directas de baseline o DP).
+        run_id = _resolver_run_id()
+        _evaluar_run(repo, run_id, seed, model_tag)
+        return
+
+    # Modo DAEMON: espera que el panel marque solicitar_evaluacion=1 sobre un
+    # experimento terminal, evalua, y sigue esperando la proxima orden.
+    while True:
+        run_id = _resolver_run_id_daemon(repo, poll)
+        log.info("Orden de evaluación recibida: run_id='%s'.", run_id)
+        _evaluar_run(repo, run_id, seed, model_tag)
+        log.info("Evaluación de '%s' finalizada. Volviendo a esperar órdenes.", run_id)
+
+
 if __name__ == "__main__":
-    main()
+    import argparse
+    parser = argparse.ArgumentParser(description="Evaluador del modelo federado final")
+    parser.add_argument("--daemon", action="store_true",
+                        help="Modo reactivo: espera ordenes del panel (solicitar_evaluacion)")
+    parser.add_argument("--poll", type=float, default=5.0,
+                        help="Intervalo de polleo del daemon (s)")
+    args = parser.parse_args()
+    main(args.daemon, args.poll)

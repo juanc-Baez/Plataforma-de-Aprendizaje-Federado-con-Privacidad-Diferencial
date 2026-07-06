@@ -78,7 +78,6 @@ def main() -> None:
     print("  [OK] valores solo 0.0 / 1.0")
     print("  [OK] No Finding = todo-ceros")
     print("  [OK] pixeles normalizados sin NaN")
-    print("\nSiguiente: Sprint 1 (PKI mTLS + Docker + FedAvg sin DP)")
 
 
 if __name__ == "__main__":

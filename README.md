@@ -11,7 +11,7 @@ modelo, cifrados con mTLS X.509 — y con **privacidad diferencial verificable**
 |---|---|---|
 | OE1 | Gobernanza del consorcio + autenticación de nodos por **mTLS X.509** (≥3 nodos) | ✅ `verify=SUCCESS` 3 nodos |
 | OE2 | Motor **FL (FedAvg) + DP-SGD** (Flower + Opacus), **ε≤10 por accountant** | ✅ |
-| OE3 | **Panel de monitoreo** (precisión/pérdida por ronda, consumo de ε, detalle por nodo) + operación (HU-012) | ✅ |
+| OE3 | **Panel de monitoreo** (precisión/pérdida por ronda, consumo de ε, detalle por nodo) + operación con roles | ✅ |
 | OE4 | Evaluación sobre 3 nodos Docker non-IID, **brecha cuantificada** | ✅ ver Resultados |
 | OE5 | Cuantificar el trade-off privacidad–utilidad | ✅ |
 
@@ -40,14 +40,15 @@ node_X (Flower client) → node_X_proxy (nginx, presenta node_X.crt)
 panel Streamlit ──(SQLite, flags reactivos)──> aggregator (daemon)
 ```
 
-- **Camino A (mTLS via sidecars nginx):** Flower corre en claro dentro de cada frontera de confianza;
+- **mTLS via sidecars nginx:** Flower corre en claro dentro de cada frontera de confianza;
   el mTLS X.509 se termina en proxies nginx (la API de Flower no expone client-auth X.509).
 - **Modelo:** ResNet-18, GroupNorm (Opacus-compat), 1 canal, 14 salidas, init ImageNet + `pos_weight`.
 - **DP-SGD (transfer learning, Tramèr & Boneh 2021):** sobre el modelo completo (11M params) el ruido
   ~√d hace inviable ε≤8; se congela el backbone y se entrena bajo DP **solo head + GroupNorm affine
   (~17k params)**. Lote lógico 256 / físico 8 (`BatchMemoryManager`); accountant **PRV**.
-- **Patrón reactivo (panel ↔ agregador):** el panel escribe flags en la DB (`solicitar_inicio`/
-  `solicitar_detencion`); el agregador en modo `--daemon` los pollea y ejecuta. El panel no orquesta Docker.
+- **Patrón reactivo (panel ↔ servicios):** el panel escribe flags en la DB (`solicitar_inicio`/
+  `solicitar_detencion`/`solicitar_evaluacion`); el agregador y el evaluador en modo `--daemon` los
+  pollean y ejecutan. El panel nunca invoca Docker directamente.
 - **Persistencia:** SQLite auditable (`experiments`, `rounds`, `node_round_metrics`, `model_evaluations`,
   `nodes`, `users`), WAL para lectura concurrente del panel.
 
@@ -79,40 +80,50 @@ python scripts/partition.py
 ### Ejecución
 
 ```bash
-# A. Federación directa — Baseline sin DP (test OE4 línea base)
+# A. Federación directa — baseline sin privacidad diferencial (línea base)
 cd ~/tfg
 FL_ROUNDS=30 docker compose -f docker/docker-compose.yml up --build --abort-on-container-exit
 
-# B. Federación con privacidad diferencial (test OE4 con DP, ε≤8)
+# B. Federación con privacidad diferencial (ε≤8)
 cd ~/tfg
 FL_ROUNDS=30 TFG_DP=1 TFG_DP_SIGMA=1.2259 TFG_BATCH_SIZE=256 TFG_DP_HEAD_LR=0.05 TFG_EPS_BUDGET=8 \
   docker compose -f docker/docker-compose.yml up --build --abort-on-container-exit
-# Nota: σ se calcula con scripts/compute_sigma.py según el tamaño real del shard
+# Nota: TFG_DP_SIGMA es opcional. Si se omite, cada nodo deriva el mismo σ en
+# tiempo de ejecución a partir del presupuesto y el tamaño real del shard
+# (misma fórmula que scripts/compute_sigma.py). Fijarlo a mano solo para
+# reproducir un σ ya conocido.
 
 # C. Evaluar modelo final sobre test global (ver acta en docs/acta_oe4_dp.md)
 docker compose -f docker/docker-compose.yml run --rm evaluator
 
-# D. Sistema completo interactivo — Panel operacional + agregador daemon
+# D. Sistema completo interactivo — panel operacional + agregador daemon
 #    (Recomendado para ver el demo: monitoreo en vivo de convergencia y consumo de ε)
 cd ~/tfg
 docker compose -f docker/docker-compose.yml -f docker/docker-compose.daemon.yml up --build
 
 #    Luego abrir: http://localhost:8501
-#    Login inicial: usuario "operador" → contraseña "Cambiar123!" → fuerza cambio
-#    Operador: Configurar → Iniciar (el daemon arranca 3 nodos) → Monitoreo en vivo
+#    Login inicial: usuario "operador" → contraseña "Operador123!" → fuerza cambio
+#    Operador: Configurar (con o sin DP) → Iniciar (el daemon arranca los 3 nodos)
+#    → Monitoreo en vivo → Evaluación del modelo (solicita la evaluación desde el
+#    panel; para que se ejecute sola, levantar el evaluador en modo daemon):
+docker compose -f docker/docker-compose.yml -f docker/docker-compose.daemon.yml \
+  --profile tools up --build -d evaluator
 ```
 
-Scripts de evaluación (OE4/P2): `scripts/partition_test.py` (test por nodo), `scripts/train_mono_nodo.py`
-(mono-nodo), `scripts/evaluar_cruzada.py` (matriz aislamiento vs federación).
+Scripts de la evaluación cruzada (aislamiento vs. federación): `scripts/partition_test.py`
+(test por nodo), `scripts/train_mono_nodo.py` (mono-nodo), `scripts/evaluar_cruzada.py`
+(matriz aislamiento vs federación).
 
 ## Estructura
 
 ```
-src/common/   model.py · dataset.py · db.py · metrics.py · seed.py · config.py · dp.py · auth.py
-src/server/   server.py (Aggregator + daemon) · node_registry.py · evaluator.py
-src/client/   client.py (FederatedClient: GPU lock, DP-SGD, retry)
+src/common/   model.py · dataset.py · db.py · metrics.py · seed.py · config.py · dp.py ·
+              auth.py · torch_utils.py
+src/server/   server.py (Aggregator + daemon) · node_registry.py · evaluator.py (+ daemon)
+src/client/   client.py (FederatedClient: GPU lock, DP-SGD, retry/reconexión)
 src/dashboard/ app.py (panel: login + roles + monitoreo + operación)
 docker/       Dockerfile.{server,client,dashboard} · docker-compose.yml (+ override .daemon.yml) · nginx/
 scripts/      partition.py · compute_sigma.py · train_mono_nodo.py · evaluar_cruzada.py · smoke_dp.py
-docs/         actas (baseline, cruzada, OE4/DP) · resultado_evaluacion_cruzada.json
+tests/        pytest — accounting DP, persistencia, auth, wiring del agregador
+docs/         actas (baseline, cruzada, DP) · resultado_evaluacion_cruzada.json
 ```

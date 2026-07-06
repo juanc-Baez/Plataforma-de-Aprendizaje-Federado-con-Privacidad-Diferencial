@@ -1,5 +1,5 @@
 """
-Fijado de semillas para reproducibilidad (Acta de Baseline §1.1).
+Fijado de semillas para reproducibilidad.
 
 Sin esto, dos corridas del mismo codigo difieren por ruido de inicializacion y la
 diferencia DP vs no-DP deja de ser atribuible a la privacidad. Llamar set_seeds()

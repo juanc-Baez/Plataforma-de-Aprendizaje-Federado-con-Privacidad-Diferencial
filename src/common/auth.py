@@ -1,5 +1,5 @@
 """
-Autenticación del panel de operación (HU-012). Torch-free (solo bcrypt + db + re).
+Autenticación del panel de operación. Torch-free (solo bcrypt + db + re).
 
 - Hash de contraseñas con bcrypt.
 - Política de complejidad (≥8, mayúscula, minúscula, número, especial).
@@ -16,7 +16,7 @@ import bcrypt
 from src.common import db
 
 DEFAULT_OPERADOR = "operador"
-DEFAULT_PASSWORD = "Cambiar123!"   # cumple complejidad; must_change=1 obliga a cambiarla
+DEFAULT_PASSWORD = "Operador123!"   # cumple complejidad; must_change=1 obliga a cambiarla
 
 
 def hash_password(pw: str) -> str:

@@ -1,31 +1,31 @@
 """
 Persistencia SQLite — store de entidades del entrenamiento federado.
 
-Implementa el esquema CONVERGIDO de la tesis (diagrama ER de persistencia +
-Anexo A, ya unificados). Es la fundacion de HU-006 y la fuente del panel
-(HU-007/008/009), la exportacion (HU-010) y la evaluacion (HU-011). NO es un
-"log de metricas": modela el entrenamiento como una ENTIDAD con ciclo de vida.
+NO es un "log de metricas": modela el entrenamiento como una ENTIDAD con ciclo
+de vida propio (configurado -> en_curso -> completado/detenido/fallido), no
+como una tabla de eventos sueltos.
 
-Modelo de datos (nombres en español, igual que el ER de la tesis):
+Modelo de datos:
     experiments ──< rounds ──< node_round_metrics >── nodes
     experiments ──| model_evaluations (0..1)
-    nodes  = registro GLOBAL del consorcio (HU-002); NO atado a un experimento.
-             La participacion por experimento queda en node_round_metrics.
+    nodes  = registro GLOBAL del consorcio, NO atado a un experimento puntual.
+             La participacion de cada nodo por experimento vive en node_round_metrics.
 
-Identidad: `run_id` (TEXT) es la clave de negocio del experimento (clase
-Experiment del diagrama de clases). Las PKs de rounds y node_round_metrics son
-COMPUESTAS sobre run_id (no surrogadas), igual que el ER.
+Identidad: `run_id` (TEXT) es la clave de negocio del experimento. Las PKs de
+rounds y node_round_metrics son COMPUESTAS sobre run_id (no surrogadas), asi
+una fila de metricas siempre queda ligada explicitamente a su experimento y ronda.
 
-Estados del experimento (HU-005 AC4 exige distinguirlos):
-    configurado          -> creado, sin correr (HU-001 AC4)
-    en_curso             -> en ejecucion (Experiment.iniciar())
-    completado           -> finalizado por rondas (Experiment.finalizar())
-    detenido_privacidad  -> DETENIDO por presupuesto ε (Experiment.detener(motivo))
+Estados del experimento:
+    configurado          -> creado, sin correr
+    en_curso             -> en ejecucion
+    completado           -> finalizado por agotar las rondas
+    detenido_privacidad  -> detenido porque se agotó el presupuesto de privacidad ε
+    detenido_operador    -> detenido manualmente desde el panel
     fallido              -> aborto por error
 
-Decision de metrica: problema multi-label desbalanceado donde accuracy engaña.
-Por ronda la metrica PRINCIPAL es `auc_global`; `accuracy_global` queda como
-secundaria (decision "mantener ambas").
+Decision de metrica: problema multi-label desbalanceado donde accuracy engaña
+(un modelo que predice "todo negativo" saca accuracy alta). Por ronda la
+metrica PRINCIPAL es `auc_global`; `accuracy_global` queda como secundaria.
 
 Concurrencia: el agregador ESCRIBE y el panel Streamlit LEE en paralelo. WAL
 permite lecturas sin bloquear la escritura.
@@ -41,17 +41,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional
 
-EPSILON_MAX = 10.0  # presupuesto maximo del marco metodologico (OG / HU-001 AC3)
+EPSILON_MAX = 10.0  # presupuesto maximo de privacidad diferencial admitido por el sistema
 
-# Estados del experimento (EXPERIMENTS.estado / HU-005 AC4).
+# Estados del experimento (EXPERIMENTS.estado).
 ESTADO_CONFIGURADO         = "configurado"
 ESTADO_EN_CURSO            = "en_curso"
 ESTADO_COMPLETADO          = "completado"            # finalizado por rondas
 ESTADO_DETENIDO_PRIVACIDAD = "detenido_privacidad"   # presupuesto ε agotado
-ESTADO_DETENIDO_OPERADOR   = "detenido_operador"     # detenido desde el panel (HU-005)
+ESTADO_DETENIDO_OPERADOR   = "detenido_operador"     # detenido desde el panel
 ESTADO_FALLIDO             = "fallido"
 
-# Estados de ronda (ROUNDS.estado / HU-006 AC4).
+# Estados de ronda (ROUNDS.estado).
 RONDA_EXITOSA = "exitosa"
 RONDA_FALLIDA = "fallida"
 
@@ -100,7 +100,7 @@ def get_conn(readonly: bool = False) -> Iterator[sqlite3.Connection]:
 
 
 # ----------------------------------------------------------------------
-# Esquema convergido (ER de persistencia + Anexo A)
+# Esquema
 # ----------------------------------------------------------------------
 _SCHEMA = """
 -- EXPERIMENTS
@@ -118,10 +118,11 @@ CREATE TABLE IF NOT EXISTS experiments (
     -- Flags de control (patron reactivo): el panel-operador los escribe, el agregador
     -- daemon los pollea. solicitar_inicio: arrancar la corrida; solicitar_detencion: cortarla.
     solicitar_inicio    INTEGER NOT NULL DEFAULT 0,
-    solicitar_detencion INTEGER NOT NULL DEFAULT 0
+    solicitar_detencion INTEGER NOT NULL DEFAULT 0,
+    solicitar_evaluacion INTEGER NOT NULL DEFAULT 0
 );
 
--- NODES: registro GLOBAL del consorcio (HU-002). node_id PK = control de duplicados.
+-- NODES: registro GLOBAL del consorcio. node_id PK = control de duplicados.
 CREATE TABLE IF NOT EXISTS nodes (
     node_id                 TEXT PRIMARY KEY,
     fingerprint_certificado TEXT NOT NULL,
@@ -136,7 +137,7 @@ CREATE TABLE IF NOT EXISTS rounds (
     auc_global       REAL,
     accuracy_global  REAL,
     loss_global      REAL,
-    epsilon_acumulado REAL,
+    epsilon_accumulated REAL,
     estado           TEXT    NOT NULL DEFAULT 'exitosa',
     timestamp        TEXT    NOT NULL,
     PRIMARY KEY (run_id, numero_ronda),
@@ -151,15 +152,15 @@ CREATE TABLE IF NOT EXISTS node_round_metrics (
     loss_local     REAL,
     accuracy_local REAL,
     epsilon_local  REAL,
-    num_samples    INTEGER,             -- peso FedAvg (HU-004 AC3)
-    participated   INTEGER NOT NULL DEFAULT 1,  -- 0/1 (HU-009 AC3)
+    num_samples    INTEGER,             -- peso FedAvg (tamaño de la particion local del nodo)
+    participated   INTEGER NOT NULL DEFAULT 1,  -- 0/1: si el nodo participo en esta ronda
     PRIMARY KEY (run_id, numero_ronda, node_id),
     FOREIGN KEY (run_id, numero_ronda)
         REFERENCES rounds(run_id, numero_ronda) ON DELETE CASCADE,
     FOREIGN KEY (node_id) REFERENCES nodes(node_id)
 );
 
--- MODEL_EVALUATIONS: evaluacion final sobre el test global (HU-011). 0..1 por experimento.
+-- MODEL_EVALUATIONS: evaluacion final sobre el test global. 0..1 por experimento.
 CREATE TABLE IF NOT EXISTS model_evaluations (
     run_id                 TEXT PRIMARY KEY,
     auc_global             REAL,
@@ -174,7 +175,7 @@ CREATE TABLE IF NOT EXISTS model_evaluations (
     FOREIGN KEY (run_id) REFERENCES experiments(run_id) ON DELETE CASCADE
 );
 
--- USERS: autenticacion del panel de operacion (HU-012). Roles: operador (acciones)
+-- USERS: autenticacion del panel de operacion. Roles: operador (acciones)
 -- y auditor (solo lectura). password_hash = bcrypt. Bloqueo a los 5 intentos fallidos.
 CREATE TABLE IF NOT EXISTS users (
     username            TEXT PRIMARY KEY,
@@ -194,6 +195,11 @@ CREATE TABLE IF NOT EXISTS users (
 _MIGRACIONES = [
     "ALTER TABLE experiments ADD COLUMN solicitar_inicio INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE experiments ADD COLUMN solicitar_detencion INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE experiments ADD COLUMN solicitar_evaluacion INTEGER NOT NULL DEFAULT 0",
+    # Estandariza el nombre de la columna a ingles (epsilon_accumulated). En bases
+    # nuevas la columna ya existe con el nombre nuevo -> el RENAME falla y se
+    # ignora; en bases viejas renombra sin perder datos.
+    "ALTER TABLE rounds RENAME COLUMN epsilon_acumulado TO epsilon_accumulated",
 ]
 
 
@@ -210,7 +216,7 @@ def init_db() -> None:
 
 
 # ----------------------------------------------------------------------
-# EXPERIMENTS (HU-001 / HU-005) — ciclo de vida iniciar/finalizar/detener
+# EXPERIMENTS — ciclo de vida iniciar/finalizar/detener
 # ----------------------------------------------------------------------
 def create_experiment(
     nombre: str,
@@ -220,9 +226,9 @@ def create_experiment(
     run_id: Optional[str] = None,
 ) -> str:
     """
-    Persiste una configuracion (HU-001 AC4) en estado 'configurado'. El CHECK
-    rechaza ε>10 a nivel de base (HU-001 AC3). `hiperparametros` se guarda como
-    JSON (num_rounds, learning_rate, batch_size, ...). Devuelve el run_id.
+    Persiste una configuracion en estado 'configurado'. El CHECK de la tabla
+    rechaza ε>10 a nivel de base. `hiperparametros` se guarda como JSON
+    (num_rounds, learning_rate, batch_size, ...). Devuelve el run_id.
     Si presupuesto_epsilon es None, el entrenamiento corre sin DP.
     """
     if presupuesto_epsilon is not None and presupuesto_epsilon > EPSILON_MAX:
@@ -264,7 +270,7 @@ def finalizar_experimento(run_id: str) -> None:
 
 def detener_experimento(run_id: str, motivo: str,
                         estado: str = ESTADO_DETENIDO_PRIVACIDAD) -> None:
-    """Experiment.detener(motivo): estado terminal + motivo + fecha_fin (HU-005 AC4)."""
+    """Marca un estado terminal (detenido/fallido) con motivo y fecha_fin."""
     with get_conn() as conn:
         conn.execute(
             """UPDATE experiments
@@ -276,7 +282,7 @@ def detener_experimento(run_id: str, motivo: str,
 
 
 def set_noise_multiplier(run_id: str, noise_multiplier: float) -> None:
-    """Guarda el ruido derivado por Opacus (audita HU-005 AC1)."""
+    """Guarda el multiplicador de ruido (sigma) que Opacus aplicó realmente en esta corrida."""
     with get_conn() as conn:
         conn.execute(
             "UPDATE experiments SET noise_multiplier = ? WHERE run_id = ?",
@@ -302,7 +308,14 @@ def list_experiments() -> List[Dict]:
         rows = conn.execute(
             "SELECT * FROM experiments ORDER BY rowid DESC"
         ).fetchall()
-        return [dict(r) for r in rows]
+        out: List[Dict] = []
+        for r in rows:
+            d = dict(r)
+            # Deserializa hiperparametros igual que get_experiment: el contrato es
+            # SIEMPRE dict (antes devolvia str y rompia el panel con AttributeError).
+            d["hiperparametros"] = json.loads(d["hiperparametros"] or "{}")
+            out.append(d)
+        return out
 
 
 def get_latest_configured() -> Optional[Dict]:
@@ -323,14 +336,14 @@ def get_latest_configured() -> Optional[Dict]:
 # CONTROL REACTIVO — flags que el panel escribe y el agregador daemon pollea
 # ----------------------------------------------------------------------
 def solicitar_inicio(run_id: str) -> None:
-    """El panel (HU-004) pide arrancar la corrida: marca el flag. NO ejecuta nada."""
+    """El panel pide arrancar la corrida: marca el flag. NO ejecuta nada."""
     with get_conn() as conn:
         conn.execute("UPDATE experiments SET solicitar_inicio = 1 WHERE run_id = ?", (run_id,))
         conn.commit()
 
 
 def solicitar_detencion(run_id: str) -> None:
-    """El panel (HU-005) pide cortar la corrida en curso: marca el flag."""
+    """El panel pide cortar la corrida en curso: marca el flag."""
     with get_conn() as conn:
         conn.execute("UPDATE experiments SET solicitar_detencion = 1 WHERE run_id = ?", (run_id,))
         conn.commit()
@@ -368,8 +381,48 @@ def get_pending_start() -> Optional[Dict]:
         return d
 
 
+# Estados terminales sobre los que tiene sentido pedir evaluacion.
+_ESTADOS_EVALUABLES = (ESTADO_COMPLETADO, ESTADO_DETENIDO_PRIVACIDAD, ESTADO_DETENIDO_OPERADOR)
+
+
+def solicitar_evaluacion(run_id: str) -> None:
+    """El panel pide evaluar un experimento terminal: marca el flag.
+    NO ejecuta nada; el servicio evaluador en modo daemon lo pollea."""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE experiments SET solicitar_evaluacion = 1 WHERE run_id = ?", (run_id,))
+        conn.commit()
+
+
+def consumir_evaluacion(run_id: str) -> bool:
+    """El evaluador consume el flag de forma ATOMICA (evita doble disparo).
+    Devuelve True si este llamado fue el que tomo la orden (rowcount==1)."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE experiments SET solicitar_evaluacion = 0 "
+            "WHERE run_id = ? AND solicitar_evaluacion = 1", (run_id,))
+        conn.commit()
+        return cur.rowcount == 1
+
+
+def get_pending_evaluation() -> Optional[Dict]:
+    """El experimento terminal mas reciente con solicitar_evaluacion=1 (lo pollea
+    el evaluador en modo daemon)."""
+    placeholders = ",".join("?" * len(_ESTADOS_EVALUABLES))
+    with get_conn(readonly=True) as conn:
+        row = conn.execute(
+            f"SELECT * FROM experiments WHERE estado IN ({placeholders}) "
+            "AND solicitar_evaluacion = 1 ORDER BY rowid DESC LIMIT 1",
+            _ESTADOS_EVALUABLES).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["hiperparametros"] = json.loads(d["hiperparametros"] or "{}")
+        return d
+
+
 # ----------------------------------------------------------------------
-# USERS — autenticacion del panel (HU-012)
+# USERS — autenticacion del panel
 # ----------------------------------------------------------------------
 MAX_FAILED_ATTEMPTS = 5  # bloqueo de la cuenta a los 5 intentos fallidos
 
@@ -397,7 +450,7 @@ def contar_usuarios() -> int:
 
 
 def actualizar_password(username: str, password_hash: str) -> None:
-    """Cambia la contraseña: limpia must_change y registra el cambio (HU-012)."""
+    """Cambia la contraseña: limpia must_change y registra la fecha del cambio."""
     with get_conn() as conn:
         conn.execute(
             "UPDATE users SET password_hash = ?, must_change = 0, "
@@ -438,14 +491,14 @@ def desbloquear_usuario(username: str) -> None:
 
 
 # ----------------------------------------------------------------------
-# NODES — registro global del consorcio (HU-002)
+# NODES — registro global del consorcio
 # ----------------------------------------------------------------------
 class NodeAlreadyExists(Exception):
-    """node_id repetido (HU-002 AC3)."""
+    """node_id repetido."""
 
 
 def register_node(node_id: str, fingerprint_certificado: str) -> str:
-    """Alta de nodo en el consorcio. Rechaza node_id duplicado (HU-002 AC3)."""
+    """Alta de nodo en el consorcio. Rechaza node_id duplicado."""
     with get_conn() as conn:
         try:
             conn.execute(
@@ -470,7 +523,7 @@ def list_nodes() -> List[Dict]:
 
 
 # ----------------------------------------------------------------------
-# ROUNDS + NODE_ROUND_METRICS (HU-006)
+# ROUNDS + NODE_ROUND_METRICS
 # ----------------------------------------------------------------------
 def record_round(
     run_id: str,
@@ -478,13 +531,13 @@ def record_round(
     auc_global: Optional[float],
     accuracy_global: Optional[float],
     loss_global: Optional[float],
-    epsilon_acumulado: Optional[float],
+    epsilon_accumulated: Optional[float],
     node_metrics: List[Dict],
 ) -> None:
     """
-    Persiste UNA ronda completa de forma ATOMICA (HU-006 AC1 + AC4): la metrica
-    global y los N registros por nodo entran en la MISMA transaccion. Si algo
-    falla, rollback total -> sin registros parciales, y se relanza el error.
+    Persiste UNA ronda completa de forma ATOMICA: la metrica global y los N
+    registros por nodo entran en la MISMA transaccion. Si algo falla, rollback
+    total -> sin registros parciales, y se relanza el error.
 
     node_metrics: lista de dicts con node_id, loss_local, accuracy_local,
                   epsilon_local, num_samples, participated (0/1, default 1).
@@ -495,10 +548,10 @@ def record_round(
             conn.execute(
                 """INSERT INTO rounds
                    (run_id, numero_ronda, auc_global, accuracy_global,
-                    loss_global, epsilon_acumulado, estado, timestamp)
+                    loss_global, epsilon_accumulated, estado, timestamp)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (run_id, numero_ronda, auc_global, accuracy_global,
-                 loss_global, epsilon_acumulado, RONDA_EXITOSA, _now()),
+                 loss_global, epsilon_accumulated, RONDA_EXITOSA, _now()),
             )
             conn.executemany(
                 """INSERT INTO node_round_metrics
@@ -521,7 +574,8 @@ def update_round_eval(run_id: str, numero_ronda: int,
                       accuracy_global: Optional[float]) -> None:
     """
     Rellena las métricas de evaluación por ronda (auc_global, accuracy_global) tras
-    la evaluación distribuida (HU-007/008). La ronda ya existe (creada en aggregate_fit).
+    la evaluación distribuida en los nodos. La ronda ya existe (creada al agregar
+    los pesos de esa ronda).
     """
     with get_conn() as conn:
         conn.execute(
@@ -533,7 +587,7 @@ def update_round_eval(run_id: str, numero_ronda: int,
 
 
 def mark_round_failed(run_id: str, numero_ronda: int) -> None:
-    """Registra una ronda fallida sin metricas (HU-006 AC4)."""
+    """Registra una ronda fallida sin metricas."""
     with get_conn() as conn:
         conn.execute(
             """INSERT OR REPLACE INTO rounds
@@ -545,7 +599,7 @@ def mark_round_failed(run_id: str, numero_ronda: int) -> None:
 
 
 def get_rounds(run_id: str) -> List[Dict]:
-    """Serie de rondas para los graficos del panel (HU-007/008)."""
+    """Serie de rondas para los graficos del panel."""
     with get_conn(readonly=True) as conn:
         rows = conn.execute(
             "SELECT * FROM rounds WHERE run_id = ? ORDER BY numero_ronda",
@@ -556,8 +610,8 @@ def get_rounds(run_id: str) -> List[Dict]:
 
 def get_node_metrics(run_id: str) -> List[Dict]:
     """
-    Detalle por nodo a lo largo de las rondas (HU-009). `participated=0` queda
-    explicito para no interpolar nodos ausentes (HU-009 AC3).
+    Detalle por nodo a lo largo de las rondas. `participated=0` queda explicito
+    para no interpolar nodos ausentes con datos ficticios.
     """
     with get_conn(readonly=True) as conn:
         rows = conn.execute(
@@ -569,7 +623,7 @@ def get_node_metrics(run_id: str) -> List[Dict]:
 
 
 # ----------------------------------------------------------------------
-# MODEL_EVALUATIONS (HU-011)
+# MODEL_EVALUATIONS
 # ----------------------------------------------------------------------
 def record_evaluation(
     run_id: str,
@@ -598,7 +652,7 @@ def record_evaluation(
 
 
 def get_evaluation(run_id: str) -> Optional[Dict]:
-    """Devuelve la evaluacion (HU-011 AC4: no recalcular)."""
+    """Devuelve la evaluacion persistida (nunca se recalcula)."""
     with get_conn(readonly=True) as conn:
         row = conn.execute(
             "SELECT * FROM model_evaluations WHERE run_id = ?", (run_id,)
@@ -611,18 +665,17 @@ def get_evaluation(run_id: str) -> Optional[Dict]:
 
 
 # ----------------------------------------------------------------------
-# Fachada OO (clase MetricsRepository del diagrama de clases)
+# Fachada OO
 # ----------------------------------------------------------------------
 class MetricsRepository:
     """
-    Fachada OO de la persistencia, alineada con la clase `MetricsRepository` del
-    diagrama de clases. Delega en las funciones del modulo (ya testeadas). No
-    retiene conexion viva a proposito: cada operacion abre/cierra la suya, patron
-    robusto para WAL + acceso concurrente del panel.
+    Fachada orientada a objetos de la persistencia. Delega en las funciones del
+    modulo (ya testeadas). No retiene conexion viva a proposito: cada operacion
+    abre/cierra la suya, patron robusto para WAL + acceso concurrente del panel.
 
-    Nota (HU-006 AC4): `guardar_ronda` SUBSUME las metricas locales en UNA
-    transaccion atomica; por eso no hay `guardar_metricas_locales` separado
-    (separarlo romperia la atomicidad).
+    `guardar_ronda` SUBSUME las metricas locales en UNA transaccion atomica; por
+    eso no hay un `guardar_metricas_locales` separado (separarlo romperia la
+    atomicidad: podria quedar la ronda global sin sus filas por nodo).
     """
 
     def __init__(self) -> None:
@@ -641,8 +694,9 @@ class MetricsRepository:
     def finalizar(self, run_id: str) -> None:
         finalizar_experimento(run_id)
 
-    def detener(self, run_id: str, motivo: str) -> None:
-        detener_experimento(run_id, motivo)
+    def detener(self, run_id: str, motivo: str,
+                estado: str = ESTADO_DETENIDO_PRIVACIDAD) -> None:
+        detener_experimento(run_id, motivo, estado)
 
     def guardar_noise_multiplier(self, run_id: str, nm: float) -> None:
         set_noise_multiplier(run_id, nm)
@@ -653,10 +707,10 @@ class MetricsRepository:
     def guardar_ronda(self, run_id: str, numero_ronda: int, *,
                      auc_global: Optional[float], accuracy_global: Optional[float],
                      loss_global: Optional[float],
-                     epsilon_acumulado: Optional[float],
+                     epsilon_accumulated: Optional[float],
                      node_metrics: List[Dict]) -> None:
         record_round(run_id, numero_ronda, auc_global, accuracy_global,
-                     loss_global, epsilon_acumulado, node_metrics)
+                     loss_global, epsilon_accumulated, node_metrics)
 
     def marcar_ronda_fallida(self, run_id: str, numero_ronda: int) -> None:
         mark_round_failed(run_id, numero_ronda)
@@ -675,7 +729,7 @@ class MetricsRepository:
                           recall_global, f1_global, path_modelo_exportado,
                           arquitectura, num_parametros)
 
-    # --- lectura (panel HU-007/008/009) ---
+    # --- lectura (para el panel) ---
     def obtener_experimento(self, run_id: str) -> Optional[Dict]:
         return get_experiment(run_id)
 
@@ -694,12 +748,63 @@ class MetricsRepository:
     def obtener_evaluacion(self, run_id: str) -> Optional[Dict]:
         return get_evaluation(run_id)
 
-    # --- HU-010 (Sprint 4, todavia no construido) ---
-    def exportar_historial(self, run_id: str) -> Path:
-        raise NotImplementedError(
-            "exportar_historial = HU-010 (Sprint 4): exporta un experimento a un "
-            ".db autocontenido. Aun no implementado."
-        )
+    # --- configuracion / control reactivo (patron panel <-> agregador daemon) ---
+    def obtener_ultimo_configurado(self) -> Optional[Dict]:
+        return get_latest_configured()
+
+    def obtener_inicio_pendiente(self) -> Optional[Dict]:
+        return get_pending_start()
+
+    def solicitar_inicio(self, run_id: str) -> None:
+        solicitar_inicio(run_id)
+
+    def solicitar_detencion(self, run_id: str) -> None:
+        solicitar_detencion(run_id)
+
+    def consumir_inicio(self, run_id: str) -> bool:
+        return consumir_inicio(run_id)
+
+    def debe_detener(self, run_id: str) -> bool:
+        return debe_detener(run_id)
+
+    # --- control reactivo de la evaluacion (panel -> evaluador daemon) ---
+    def obtener_evaluacion_pendiente(self) -> Optional[Dict]:
+        return get_pending_evaluation()
+
+    def solicitar_evaluacion(self, run_id: str) -> None:
+        solicitar_evaluacion(run_id)
+
+    def consumir_evaluacion(self, run_id: str) -> bool:
+        return consumir_evaluacion(run_id)
+
+    # --- exportacion del historial como artefacto SQLite autocontenido ---
+    def exportar_historial(self, run_id: str, dest: Optional[Path] = None) -> Path:
+        """Exporta UN experimento a un .db autocontenido (configuracion + todas las
+        rondas + metricas globales y por nodo + evaluacion + nodos referenciados).
+        Legible con cualquier herramienta SQLite, sin dependencia del sistema."""
+        if get_experiment(run_id) is None:
+            raise ValueError(f"run_id inexistente: {run_id}")
+        dest = Path(dest) if dest is not None else _db_path().parent / f"export_{run_id}.db"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            dest.unlink()
+        out = sqlite3.connect(str(dest))
+        try:
+            out.executescript(_SCHEMA)
+            out.execute("ATTACH DATABASE ? AS src", (str(_db_path()),))
+            # Orden respetando FKs: experiments -> nodes -> rounds -> node_round_metrics.
+            out.execute("INSERT INTO experiments SELECT * FROM src.experiments WHERE run_id = ?", (run_id,))
+            out.execute(
+                "INSERT INTO nodes SELECT * FROM src.nodes WHERE node_id IN "
+                "(SELECT DISTINCT node_id FROM src.node_round_metrics WHERE run_id = ?)", (run_id,))
+            out.execute("INSERT INTO rounds SELECT * FROM src.rounds WHERE run_id = ?", (run_id,))
+            out.execute("INSERT INTO node_round_metrics SELECT * FROM src.node_round_metrics WHERE run_id = ?", (run_id,))
+            out.execute("INSERT INTO model_evaluations SELECT * FROM src.model_evaluations WHERE run_id = ?", (run_id,))
+            out.commit()
+            out.execute("DETACH DATABASE src")
+        finally:
+            out.close()
+        return dest
 
 
 if __name__ == "__main__":

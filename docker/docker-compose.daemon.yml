@@ -1,11 +1,38 @@
-# Override para el MODO DAEMON (patron reactivo, Fase 6).
+# Override para el MODO DAEMON (patron reactivo panel <-> servicios).
 #
 # Uso:
 #   docker compose -f docker/docker-compose.yml -f docker/docker-compose.daemon.yml up --build
 #
 # El agregador NO corre las rondas al arrancar: entra en loop esperando que el panel
 # (servicio dashboard, :8501) marque solicitar_inicio en un experimento configurado.
-# Los nodos reintentan la conexion con backoff hasta que el agregador levanta Flower.
+# Los nodos, en TFG_CLIENT_DAEMON=1, reintentan conectar con backoff indefinidamente:
+# tanto ANTES de la primera federacion (agregador aun no levanto Flower) como
+# DESPUES de que una federacion termina (para atender la PROXIMA corrida sin que el
+# operador tenga que reiniciar los contenedores a mano). Sin esto, el nodo terminaba
+# su proceso al cerrar la primera federacion (exit 0) y el agregador quedaba
+# esperando clientes que ya no existian en la corrida siguiente.
+#
+# El evaluador sigue el MISMO patron: en vez de que el panel invoque
+# `docker run` (acoplamiento panel->Docker, evitado por diseño), marca
+# solicitar_evaluacion y este servicio -corriendo en loop, profile "tools"- lo
+# consume de forma atomica. Arrancarlo con:
+#   docker compose -f docker/docker-compose.yml -f docker/docker-compose.daemon.yml \
+#     --profile tools up --build -d evaluator
 services:
   aggregator:
     command: ["--min-clients", "3", "--port", "9092", "--daemon", "--poll", "3"]
+
+  evaluator:
+    command: ["--daemon", "--poll", "5"]
+
+  node_1:
+    environment:
+      TFG_CLIENT_DAEMON: "1"
+
+  node_2:
+    environment:
+      TFG_CLIENT_DAEMON: "1"
+
+  node_3:
+    environment:
+      TFG_CLIENT_DAEMON: "1"

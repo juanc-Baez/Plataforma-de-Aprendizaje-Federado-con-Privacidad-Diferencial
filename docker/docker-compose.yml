@@ -1,6 +1,6 @@
-# docker-compose.yml — Plataforma FL federada (Sprint 1: FedAvg sin DP)
+# docker-compose.yml — Plataforma de aprendizaje federado con privacidad diferencial
 #
-# Arquitectura de seguridad (Camino A): mTLS X.509 terminado en sidecars nginx.
+# Arquitectura de seguridad: mTLS X.509 terminado en sidecars nginx.
 #
 #   node_X (Flower client, gRPC plano)
 #     -> node_X_proxy (nginx, presenta node_X.crt) --mTLS X.509-->
@@ -9,12 +9,12 @@
 #
 # Flower corre en claro dentro de cada frontera de confianza; el mTLS vive entre
 # los proxies (la frontera inter-institucion). La PKI X.509 (CA + certs) es la
-# autenticacion de nodos de OE1.
+# autenticacion de nodos del consorcio.
 #
 # Uso:
 #   cd ~/tfg && docker compose -f docker/docker-compose.yml up --build
 #
-# Evidencia OE1 (en otra terminal):
+# Verificar la autenticacion mTLS (en otra terminal):
 #   docker logs docker-aggregator_proxy-1     # DN de cada nodo + verify=SUCCESS
 #   docker exec aggregator_proxy tcpdump -i eth0 -w /tmp/mtls.pcap port 8443
 
@@ -92,7 +92,7 @@ services:
       - ../certs/server.crt:/etc/nginx/certs/server.crt:ro
       - ../certs/server.key:/etc/nginx/certs/server.key:ro
     ports:
-      - "8443:8443"           # expuesto al host para captura de trafico (OE1)
+      - "8443:8443"           # expuesto al host para poder capturar el trafico mTLS
     networks:
       - fl_net
     depends_on:
@@ -159,7 +159,7 @@ services:
       - ../certs/node_3.crt:/etc/nginx/certs/node.crt:ro
       - ../certs/node_3.key:/etc/nginx/certs/node.key:ro
 
-  # ======================= Panel de operacion (OE3 + HU-012) =======================
+  # ======================= Panel de operacion =======================
   # Streamlit. Monta outputs/ en RW: el operador escribe config/flags/usuarios. El
   # agregador daemon pollea esos flags. Corre como root -> puede escribir la DB.
   dashboard:
@@ -170,14 +170,13 @@ services:
       TFG_DB_PATH: /app/outputs/tfg.db
     volumes:
       - ../outputs:/app/outputs            # RW: SQLite + metas + resultado cruzada
-      - /var/run/docker.sock:/var/run/docker.sock  # acceso a Docker para ejecutar evaluador
     ports:
       - "8501:8501"
     networks:
       - fl_net
     restart: "no"
 
-  # ======================= Evaluador (post-federacion, HU-011 / Acta de Baseline §2) =======================
+  # ======================= Evaluador (post-federacion) =======================
   # Usa la imagen del CLIENTE (tiene torch + dataset). NO arranca con `up` (profile tools).
   # Corre a demanda DESPUES de la federacion:
   #   docker compose -f docker/docker-compose.yml run --rm evaluator

@@ -1,14 +1,9 @@
-# Panel de operación (OE3 + HU-012) — Streamlit. Imagen liviana, sin CUDA ni torch
+# Panel de operación — Streamlit. Imagen liviana, sin CUDA ni torch
 # (el panel solo lee/escribe la SQLite; no entrena). Corre como root en el contenedor,
 # por eso puede ESCRIBIR la DB montada (los writes del operador: config, flags, usuarios).
 FROM python:3.10-slim
 
 WORKDIR /app
-
-# Instalar Docker CLI (para ejecutar evaluador desde el panel)
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        docker.io \
-    && rm -rf /var/lib/apt/lists/*
 
 # streamlit arrastra pandas/altair/pyarrow; bcrypt para los hashes de auth.
 COPY requirements.txt .

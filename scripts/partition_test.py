@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Particiona el TEST GLOBAL en test sets por nodo (test_node_1/2/3) para la evaluacion
-cruzada de OE4 (P2: costo del aislamiento).
+cruzada que mide el costo del aislamiento.
 
 ADITIVO: NO toca los shards de entrenamiento (node_1/2/3) ni el test global (test).
 Solo AGREGA las claves test_node_1/2/3 al manifest. Lee los parametros del propio

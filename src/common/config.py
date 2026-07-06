@@ -24,7 +24,7 @@ def _b(key: str, default: bool) -> bool:
     return v.strip().lower() not in ("0", "false", "no", "")
 
 
-SEED           = _i("TFG_SEED", 42)              # reproducibilidad (Acta §1.1)
+SEED           = _i("TFG_SEED", 42)              # reproducibilidad
 LR             = _f("TFG_LR", 1e-3)              # Adam (pico del schedule)
 LR_SCHEDULE    = _b("TFG_LR_SCHEDULE", True)     # cosine decay del LR por ronda (mejor fine-tuning)
 BATCH_SIZE     = _i("TFG_BATCH_SIZE", 64)        # batch lógico (DP parte en físicos de 8 con BatchMemoryManager)
@@ -41,7 +41,7 @@ DP_ENABLED       = _b("TFG_DP", False)              # activa DP-SGD en el client
 DP_SIGMA         = _f("TFG_DP_SIGMA", 0.0)          # noise_multiplier FIJO (lo calcula scripts/compute_sigma.py); 0 = sin ruido
 MAX_GRAD_NORM    = _f("TFG_MAX_GRAD_NORM", 1.0)     # clipping C por-muestra
 TARGET_DELTA     = _f("TFG_DELTA", 1e-5)            # delta del accountant
-PRESUPUESTO_EPS  = _f("TFG_EPS_BUDGET", 8.0)        # presupuesto epsilon (<=10, OG); stop al alcanzarlo
+PRESUPUESTO_EPS  = _f("TFG_EPS_BUDGET", 8.0)        # presupuesto epsilon (<=10); detiene el entrenamiento al alcanzarlo
 MAX_PHYS_BATCH   = _i("TFG_MAX_PHYS_BATCH", 8)      # lote fisico de BatchMemoryManager (cabe en VRAM)
 DP_PARTIAL       = _b("TFG_DP_PARTIAL", True)       # DP transfer learning: congela backbone, entrena solo head+GN (Tramer 2021). Imprescindible: full-model DP colapsa por ruido ~sqrt(d)
 DP_HEAD_LR       = _f("TFG_DP_HEAD_LR", 5e-2)       # LR alto para la cabeza bajo DP (pocos params + ruido -> necesita LR mayor)

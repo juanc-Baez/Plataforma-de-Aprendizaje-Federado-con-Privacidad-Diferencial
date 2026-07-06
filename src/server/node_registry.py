@@ -1,15 +1,14 @@
 """
-NodeRegistry — autoridad de registro del consorcio (clase del diagrama de clases).
+NodeRegistry — padron de nodos institucionales del consorcio.
 
-Responsabilidad: registrar la identidad X.509 de cada nodo institucional (HU-002),
+Responsabilidad: registrar la identidad X.509 de cada nodo institucional,
 guardando la huella (fingerprint) de su certificado para trazabilidad y para
-satisfacer el FK de `node_round_metrics.node_id -> nodes.node_id`.
+satisfacer la FK de `node_round_metrics.node_id -> nodes.node_id`.
 
 IMPORTANTE: la AUTENTICACION mTLS en si —la verificacion del handshake TLS contra
 la CA— la TERMINA nginx (`aggregator_proxy`, ssl_verify_client on), NO este modulo.
-Aca solo se registra/da-de-alta la identidad. Por eso `autenticar_mtls` del diagrama
-se materializa en el proxy, no en codigo Python: este registry es el lado de
-gobernanza (padron + huella).
+Aca solo se registra/da-de-alta la identidad; el handshake criptografico ocurre
+en el proxy, no en este codigo Python.
 """
 import logging
 from pathlib import Path
@@ -35,7 +34,7 @@ class NodeRegistry:
         return "SHA256:" + cert.fingerprint(hashes.SHA256()).hex(":")
 
     def registrar_nodo(self, node_id: str, cert_path: Path) -> str:
-        """Da de alta un nodo con la huella de su certificado (HU-002 AC1)."""
+        """Da de alta un nodo con la huella de su certificado."""
         fp = self._fingerprint(cert_path)
         try:
             self.repo.registrar_nodo(node_id, fp)
