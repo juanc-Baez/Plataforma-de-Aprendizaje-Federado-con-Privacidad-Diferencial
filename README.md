@@ -5,15 +5,20 @@ colaborativamente un modelo de diagnóstico sobre radiografías de tórax (NIH C
 14 patologías multi-label) **sin transferir datos de pacientes** — solo viajan parámetros del
 modelo, cifrados con mTLS X.509 — y con **privacidad diferencial verificable** (presupuesto ε≤10).
 
-## Qué demuestra (objetivos)
+## Qué hace el prototipo
 
-| OE | Qué | Estado |
+Este repositorio implementa el artefacto tecnológico del proyecto: la plataforma que
+permite entrenar el modelo de forma colaborativa entre nodos, sin transferir datos.
+El proyecto de tesis en sí (marco teórico, relevamiento, diseño metodológico, análisis
+de costos y riesgos, conclusiones) es más amplio que este código; lo que sigue describe
+puntualmente las capacidades del prototipo.
+
+| Capacidad | Qué hace | Estado |
 |---|---|---|
-| OE1 | Gobernanza del consorcio + autenticación de nodos por **mTLS X.509** (≥3 nodos) | ✅ `verify=SUCCESS` 3 nodos |
-| OE2 | Motor **FL (FedAvg) + DP-SGD** (Flower + Opacus), **ε≤10 por accountant** | ✅ |
-| OE3 | **Panel de monitoreo** (precisión/pérdida por ronda, consumo de ε, detalle por nodo) + operación con roles | ✅ |
-| OE4 | Evaluación sobre 3 nodos Docker non-IID, **brecha cuantificada** | ✅ ver Resultados |
-| OE5 | Cuantificar el trade-off privacidad–utilidad | ✅ |
+| Gobernanza del consorcio | Autenticación de nodos por **mTLS X.509** (≥3 nodos) | ✅ `verify=SUCCESS` 3 nodos |
+| Motor de entrenamiento | **FL (FedAvg) + DP-SGD** (Flower + Opacus), **ε≤10 por accountant** | ✅ |
+| Panel de monitoreo y operación | Precisión/pérdida por ronda, consumo de ε, detalle por nodo, roles | ✅ |
+| Evaluación cuantitativa | 3 nodos Docker non-IID, **brecha aislamiento/federación/privacidad cuantificada** | ✅ ver Resultados |
 
 ## Resultados (test global, 25.596 imágenes)
 
@@ -28,7 +33,7 @@ modelo, cifrados con mTLS X.509 — y con **privacidad diferencial verificable**
 - **Costo de la privacidad:** −0.112 de AUC macro (0.660 → 0.547). El presupuesto se respetó y el
   sistema **se detuvo automáticamente** al agotarlo. El costo no es uniforme: las patologías raras
   se penalizan más (Hernia 0.356 vs Effusion 0.623).
-- **Lectura honesta:** el objetivo del prototipo era *cuantificar* el trade-off, no entregar un
+- **Lectura honesta:** esta evaluación buscaba *cuantificar* el trade-off, no entregar un
   modelo clínicamente desplegable. A esta escala (20k imgs, ε≤8) la privacidad cuesta caro;
   la literatura ubica el punto favorable en volúmenes de datos mayores. (Detalle en `docs/acta_oe4_dp.md`.)
 
