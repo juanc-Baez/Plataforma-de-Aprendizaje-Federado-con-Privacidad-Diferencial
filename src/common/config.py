@@ -2,7 +2,7 @@
 Hiperparámetros de entrenamiento — fuente única, sin torch.
 
 Lo importan tanto el cliente (que ENTRENA con estos valores) como el agregador
-(que los REGISTRA en experiments.hiperparametros). Así el acta y la base reflejan
+(que los REGISTRA en experiments.hiperparametros). Así la base refleja
 exactamente lo que se corrió. Tunear acá (un solo lugar) + `docker compose up --build`
 (el COPY de src es rápido, las deps quedan cacheadas) o por variable de entorno.
 """

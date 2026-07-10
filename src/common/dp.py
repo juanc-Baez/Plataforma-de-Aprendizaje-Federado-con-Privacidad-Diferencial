@@ -1,7 +1,7 @@
 """
 Utilidades de Privacidad Diferencial (Opacus) — lado cliente.
 
-Diseno de accounting FEDERADO (decision central, ver acta DP):
+Diseno de accounting FEDERADO (decision central):
   - sigma (noise_multiplier) FIJO para todo el entrenamiento, calculado una vez para
     que el cliente PEOR caso (mayor sample_rate q=B/n -> shard mas chico) llegue al
     presupuesto epsilon en el numero de rondas previsto. NO se usa
@@ -10,7 +10,7 @@ Diseno de accounting FEDERADO (decision central, ver acta DP):
     ACUMULADA analiticamente: cuenta total = server_round * pasos_por_epoca, con su
     propio q. Reporta epsilon_local; el server toma el max como epsilon del sistema.
   - Modelo de privacidad: sample-level subsampled-Gaussian por cliente (a declarar
-    explicito en la memoria por honestidad). epsilon del sistema = max sobre clientes
+    explicito en el documento). epsilon del sistema = max sobre clientes
     (garantia por-muestra peor caso).
 
 IMPORTANTE: importa torch/opacus -> SOLO en imagenes con torch (cliente, evaluador,

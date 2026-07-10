@@ -43,7 +43,7 @@ nodo**. Lift en cancha propia: node_1 +0.010, node_3 +0.009, **node_2 +0.054**.
 El mayor beneficio es para el nodo con menos datos y para patologías raras —
 exactamente el valor de la diversidad que aporta la federación (P2).
 
-## Encuadre honesto
+## Encuadre del resultado
 
 El gap OOD es modesto **por diseño**: el non-IID es un sesgo de etiqueta leve (P_HOME=0.65,
 JS=0.054) sobre datos de una sola institución (NIH) → no hay domain shift de scanner/hospital

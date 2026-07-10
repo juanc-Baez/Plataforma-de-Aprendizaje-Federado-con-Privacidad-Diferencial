@@ -44,7 +44,7 @@ dimensión arrastra lo que el mecanismo DP-SGD requiere para operar:
 - **Costo de la privacidad (puro):** ~0.68 → **0.547 = −0.13** (head+GN sin-DP vs con-DP, igual capacidad).
 - **Brecha total vs baseline completo:** 0.66 → 0.547 = **−0.11**.
 
-## Lectura honesta (conclusión de OE4)
+## Conclusión
 
 La privacidad diferencial a ε≤8 sobre 20k imágenes tiene un **costo real y mensurable** (~0.11–0.13
 de AUC). El modelo DP es modesto (recall ~0, Hernia bajo azar): bajo el ruido de privacidad y con

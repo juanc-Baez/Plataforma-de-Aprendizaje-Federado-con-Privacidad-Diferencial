@@ -51,7 +51,7 @@ def multilabel_report(
     threshold: float = 0.5,
 ) -> Dict:
     """
-    Reporte completo para el acta. y_true / y_score: arrays [N, C] (C=14).
+    Reporte completo de métricas. y_true / y_score: arrays [N, C] (C=14).
     Devuelve auc_macro, auc por patología, positivos por patología, accuracy global
     y precision/recall/F1 macro.
     """
