@@ -1,6 +1,6 @@
 # Plataforma de Aprendizaje Federado con Privacidad Diferencial
 
-Prototipo de TFG (Ing. en Software, UES21): permite a instituciones de salud entrenar
+Prototipo de TFG (Ing. en Software): permite a instituciones de salud entrenar
 colaborativamente un modelo de diagnóstico sobre radiografías de tórax (NIH ChestX-ray14,
 14 patologías multi-label) **sin transferir datos de pacientes** — solo viajan parámetros del
 modelo, cifrados con mTLS X.509 — y con **privacidad diferencial verificable** (presupuesto ε≤10).
