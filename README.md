@@ -33,7 +33,7 @@ puntualmente las capacidades del prototipo.
 - **Costo de la privacidad:** −0.112 de AUC macro (0.660 → 0.547). El presupuesto se respetó y el
   sistema **se detuvo automáticamente** al agotarlo. El costo no es uniforme: las patologías raras
   se penalizan más (Hernia 0.356 vs Effusion 0.623).
-- **Lectura honesta:** esta evaluación buscaba *cuantificar* el trade-off, no entregar un
+- **Alcance de la evaluación:** esta evaluación buscaba *cuantificar* el trade-off, no entregar un
   modelo clínicamente desplegable. A esta escala (20k imgs, ε≤8) la privacidad cuesta caro;
   la literatura ubica el punto favorable en volúmenes de datos mayores. (Detalle en `docs/acta_oe4_dp.md`.)
 

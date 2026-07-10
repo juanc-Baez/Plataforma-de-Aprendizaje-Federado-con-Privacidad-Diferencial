@@ -15,7 +15,7 @@ Ruteo (identico a scripts/partition.py, pero sobre el pool de TEST):
   - pacientes No Finding -> reparto parejo ponderado por node_ratios
   - SIN subsample y SIN cap de NF: se particiona el test COMPLETO (union = test global)
 
-Caveat honesto (para el analisis): clases raras (Hernia 86, Fibrosis 435 en el test
+Nota para el analisis: clases raras (Hernia 86, Fibrosis 435 en el test
 global) pueden quedar con 0 positivos en el test de algun nodo -> su AUC sale None y el
 macro promedia solo las clases validas (ver src/common/metrics.py). Mencionarlo al leer
 la matriz cruzada.
