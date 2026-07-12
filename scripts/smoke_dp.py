@@ -17,9 +17,9 @@ model.conv1 = torch.nn.Conv2d(1, 64, kernel_size=7, stride=2, padding=3, bias=Fa
 model.fc = torch.nn.Linear(model.fc.in_features, 14)
 
 # BatchNorm -> GroupNorm (Opacus rechaza BatchNorm)
-print("Incompatibilidades antes del fix:", len(ModuleValidator.validate(model, strict=False)))
+print("Incompatibilidades sin corregir:", len(ModuleValidator.validate(model, strict=False)))
 model = ModuleValidator.fix(model)
-print("Incompatibilidades despues del fix:", len(ModuleValidator.validate(model, strict=False)))
+print("Incompatibilidades tras ModuleValidator.fix():", len(ModuleValidator.validate(model, strict=False)))
 
 # Opacus calcula gradientes por-muestra con hooks en el backward, y CUALQUIER
 # operacion inplace los rompe. ResNet tiene dos focos de inplace:
@@ -42,7 +42,7 @@ def _basic_block_forward(self, x):
     out = self.bn2(out)
     if self.downsample is not None:
         identity = self.downsample(x)
-    out = out + identity  # antes: out += identity (inplace, rompe Opacus)
+    out = out + identity  # no usar out += identity: la suma inplace rompe los hooks de Opacus
     out = self.relu(out)
     return out
 

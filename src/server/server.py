@@ -213,12 +213,11 @@ class Aggregator(fl.server.strategy.FedAvg):
 def build_strategy(repo: MetricsRepository, registry: NodeRegistry, run_id: str,
                    min_clients: int, total_rounds: int, exp: Dict) -> fl.server.strategy.Strategy:
     """
-    La config DP de la ESTRATEGIA sale del experimento (`exp`), no de variables de
-    entorno globales: asi el checkbox + presupuesto que el operador elige en el
-    panel realmente determinan si esta corrida usa DP-SGD (antes quedaban
-    persistidos en la base pero nunca llegaban al runtime). El modo one-shot sigue
-    funcionando igual: `_resolver_experimento` puebla estos mismos campos desde
-    variables de entorno cuando crea el experimento por defecto.
+    Construye la estrategia FedAvg del agregador. La configuracion de privacidad
+    diferencial (si la corrida usa DP-SGD, el presupuesto epsilon, delta y la norma
+    de recorte) se lee del experimento (`exp`): la columna `presupuesto_epsilon` y
+    el JSON `hiperparametros`. En el modo one-shot, `_resolver_experimento` puebla
+    esos mismos campos desde variables de entorno al crear el experimento por defecto.
     """
     hp = exp.get("hiperparametros") or {}
     dp_enabled = bool(hp.get("dp_enabled", False))

@@ -158,8 +158,8 @@ class FederatedClient(fl.client.NumPyClient):
         sigma = float(config.get("noise_multiplier", 0.0))
         if dp_on and sigma <= 0.0:
             # Sin sigma fijo explicito (override manual via TFG_DP_SIGMA, p.ej.
-            # para reproducir una corrida anterior): derivarlo del presupuesto
-            # de ESTE experimento.
+            # para reproducir una corrida con un sigma conocido): derivarlo del
+            # presupuesto de ESTE experimento.
             # Deterministico -> los 3 nodos calculan el MISMO sigma sin coordinarse
             # (leen el mismo manifest publico). Misma formula que scripts/compute_sigma.py.
             presupuesto = float(config.get("presupuesto_epsilon", cfg.PRESUPUESTO_EPS))
@@ -307,11 +307,10 @@ def main(node_id: str, server_host: str, server_port: int, daemon: bool = False)
                 insecure=True,
             )
             if not daemon:
-                return  # modo one-shot (baseline/DP CLI): una federacion y listo, NO romper
+                return  # modo one-shot: corre una sola federacion y el proceso termina
             # Modo daemon: el agregador puede atender OTRO experimento mas adelante
-            # (mismo patron reactivo del lado servidor). Sin este loop, el proceso
-            # terminaba tras la primera federacion y el contenedor moria (exit 0),
-            # dejando al agregador esperando clientes que ya no existen.
+            # (mismo patron reactivo del lado servidor), asi que el cliente vuelve a
+            # esperar la proxima corrida en vez de terminar el proceso.
             log.info("%s: federación finalizada. Esperando la próxima corrida (daemon).", node_id)
             delay, total = 2.0, 0.0   # backoff fresco para la proxima espera
         except Exception as exc:

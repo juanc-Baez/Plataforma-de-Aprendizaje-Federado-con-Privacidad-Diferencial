@@ -115,7 +115,7 @@ for pid, imgs in nf_patients:
 # 3) subsamplear cada nodo a su tamano y NF% objetivo, conservando el skew.
 #    CLAVE: los pacientes patologicos arrastran placas normales (No Finding).
 #    Esas imagenes incidentales se cuentan contra el cupo de NF para no inflar
-#    ni el total ni el %NF (bug corregido: antes el NF entraba dos veces).
+#    ni el total ni el %NF.
 assign = {n: [] for n in NODES}
 for n in NODES:
     random.shuffle(pool[n]["path"]); random.shuffle(pool[n]["nf"])

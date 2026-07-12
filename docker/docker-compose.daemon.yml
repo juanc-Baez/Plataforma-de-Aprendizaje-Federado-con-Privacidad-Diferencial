@@ -6,11 +6,9 @@
 # El agregador NO corre las rondas al arrancar: entra en loop esperando que el panel
 # (servicio dashboard, :8501) marque solicitar_inicio en un experimento configurado.
 # Los nodos, en TFG_CLIENT_DAEMON=1, reintentan conectar con backoff indefinidamente:
-# tanto ANTES de la primera federacion (agregador aun no levanto Flower) como
-# DESPUES de que una federacion termina (para atender la PROXIMA corrida sin que el
-# operador tenga que reiniciar los contenedores a mano). Sin esto, el nodo terminaba
-# su proceso al cerrar la primera federacion (exit 0) y el agregador quedaba
-# esperando clientes que ya no existian en la corrida siguiente.
+# tanto antes de la primera federacion (el agregador aun no levanto Flower) como
+# despues de que una federacion termina, para atender la PROXIMA corrida sin que el
+# operador tenga que reiniciar los contenedores a mano.
 #
 # El evaluador sigue el MISMO patron: en vez de que el panel invoque
 # `docker run` (acoplamiento panel->Docker, evitado por diseño), marca

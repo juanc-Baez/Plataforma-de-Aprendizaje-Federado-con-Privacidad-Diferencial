@@ -12,8 +12,8 @@ Receta IDENTICA al baseline federado (unica diferencia = aislamiento, no la rece
 Computo comparable: 30 epocas sobre el shard propio = 30 rondas x 1 epoca local del
 federado (mismo numero de pasadas por los datos del nodo).
 
-num_workers=0: en WSL los workers del DataLoader hacen deadlock (visto esta sesion);
-cache_images compensa la velocidad. Salida: modelo_solo_<node>_seed42.pth + .meta.json.
+num_workers=0: en WSL los workers del DataLoader hacen deadlock; cache_images
+compensa la velocidad. Salida: modelo_solo_<node>_seed42.pth + .meta.json.
 """
 import sys, os, time, math, json, argparse
 import numpy as np, torch, torch.nn as nn

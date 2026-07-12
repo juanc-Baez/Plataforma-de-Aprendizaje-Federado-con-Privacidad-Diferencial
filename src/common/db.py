@@ -312,7 +312,7 @@ def list_experiments() -> List[Dict]:
         for r in rows:
             d = dict(r)
             # Deserializa hiperparametros igual que get_experiment: el contrato es
-            # SIEMPRE dict (antes devolvia str y rompia el panel con AttributeError).
+            # SIEMPRE dict, para que el panel lo reciba parseado y no como string JSON.
             d["hiperparametros"] = json.loads(d["hiperparametros"] or "{}")
             out.append(d)
         return out
