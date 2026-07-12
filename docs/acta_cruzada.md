@@ -49,7 +49,8 @@ El gap OOD es modesto **por diseño**: el non-IID es un sesgo de etiqueta leve (
 JS=0.054) sobre datos de una sola institución (NIH) → no hay domain shift de scanner/hospital
 como en Zech 2018. Se reporta el efecto real (mensurable pero leve a nivel macro, claro a
 nivel patología-hogar), no uno exagerado. Subir P_HOME daría un gap mayor pero rompería el
-realismo "hospital general".
+realismo "hospital general" (decisión de diseño cerrada; ver el análisis del trade-off
+en el comentario de P_HOME en `scripts/partition.py`).
 
 ## Caveat metodológico
 
