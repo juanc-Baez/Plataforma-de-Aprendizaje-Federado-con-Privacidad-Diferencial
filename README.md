@@ -5,6 +5,8 @@ colaborativamente un modelo de diagnóstico sobre radiografías de tórax (NIH C
 14 patologías multi-label) **sin transferir datos de pacientes** — solo viajan parámetros del
 modelo, cifrados con mTLS X.509 — y con **privacidad diferencial verificable** (presupuesto ε≤10).
 
+https://drive.google.com/file/d/1lTr-TuGEzhH6EWUYK3aFurH4JRAYZWWi/view?usp=sharing
+
 ## Qué hace el prototipo
 
 Este repositorio implementa el artefacto tecnológico del proyecto: la plataforma que
