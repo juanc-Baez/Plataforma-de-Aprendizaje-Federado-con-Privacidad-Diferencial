@@ -491,6 +491,8 @@ def vista_monitoreo() -> None:
                 )
                 if st.button("Refrescar", key="refrescar_eval"):
                     st.rerun()
+            elif rol != "operador":
+                st.info("El entrenamiento finalizó. La evaluación la solicita el Operador.")
             else:
                 st.info("El entrenamiento finalizó. Podés solicitar la evaluación sobre el test global.")
                 if st.button("Solicitar evaluación", type="primary", use_container_width=True):
