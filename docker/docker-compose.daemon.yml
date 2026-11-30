@@ -34,3 +34,23 @@ services:
   node_3:
     environment:
       TFG_CLIENT_DAEMON: "1"
+
+  # Supervisor de nodos: atiende el boton "Verificar nodos" del panel (flag en
+  # node_checks). Revisa los contenedores de los nodos y arranca los que se cayeron
+  # (p.ej. matados por falta de memoria). Reusa la imagen liviana del panel (sin torch).
+  # Monta el socket de Docker: el alcance esta acotado en src/server/supervisor.py a
+  # arrancar contenedores node_N / node_N_proxy de este proyecto (nunca detiene ni borra).
+  supervisor:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.dashboard
+    entrypoint: ["python", "-m", "src.server.supervisor"]
+    command: ["--poll", "2"]
+    environment:
+      TFG_DB_PATH: /app/outputs/tfg.db
+    volumes:
+      - ../outputs:/app/outputs
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - fl_net
+    restart: "no"

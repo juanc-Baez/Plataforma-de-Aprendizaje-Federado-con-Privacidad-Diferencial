@@ -61,7 +61,36 @@ def test_build_strategy_sin_dp_no_manda_config_dp():
     cfg = strategy.on_fit_config_fn(1)
     assert "dp_enabled" not in cfg
     assert "noise_multiplier" not in cfg
-    assert set(cfg) == {"server_round", "total_rounds"}
+    assert set(cfg) == {"server_round", "total_rounds", "batch_size", "learning_rate",
+                        "local_epochs"}
+
+
+def test_build_strategy_manda_lote_y_lr_del_experimento():
+    """Regresión: el lote y el LR elegidos en el panel (experiments.hiperparametros)
+    deben viajar a los nodos en el fit_config. Antes los nodos usaban siempre
+    TFG_BATCH_SIZE del entorno (64) e ignoraban el panel, con DP mucho más ruidoso."""
+    repo, registry = _repo_and_registry()
+    run_id = repo.guardar_experimento(
+        nombre="exp-lote",
+        hiperparametros={"num_rounds": 30, "dp_enabled": True, "batch_size": 256,
+                         "learning_rate": 2e-3, "local_epochs": 2},
+        presupuesto_epsilon=8.0,
+    )
+    exp = repo.obtener_experimento(run_id)
+    strategy = build_strategy(repo, registry, run_id, min_clients=3, total_rounds=30, exp=exp)
+
+    cfg = strategy.on_fit_config_fn(1)
+    assert cfg["batch_size"] == 256
+    assert cfg["learning_rate"] == 2e-3
+    assert cfg["local_epochs"] == 2
+
+
+def test_lr_del_cliente_parte_del_lr_del_experimento():
+    """El schedule coseno del nodo arranca en el LR que manda el agregador."""
+    from src.client.client import FederatedClient
+    lr = FederatedClient._lr_for_round({"learning_rate": 2e-3, "server_round": 1,
+                                         "total_rounds": 30})
+    assert lr == 2e-3
 
 
 def test_build_strategy_respeta_override_manual_de_sigma():
@@ -114,3 +143,83 @@ def test_aggregator_corta_por_presupuesto_del_experimento_no_global():
 
     assert strategy.budget_exceeded is True   # 2.05 >= 2.0 - 0.05
     assert repo.obtener_experimento(run_id)["noise_multiplier"] == 0.9
+
+
+# ---------------------------------------------------------------------------
+# Selección de nodos del experimento (panel -> agregador)
+# ---------------------------------------------------------------------------
+class _FakeProxy:
+    """ClientProxy mínimo: cid efímero + node_id vía get_properties."""
+    def __init__(self, cid, node_id):
+        self.cid, self.node_id = cid, node_id
+
+    def get_properties(self, ins, timeout, group_id):
+        from flwr.common import Code, GetPropertiesRes, Status
+        return GetPropertiesRes(status=Status(Code.OK, ""), properties={"node_id": self.node_id})
+
+
+class _FakeManager:
+    def __init__(self, proxies):
+        self.proxies = {p.cid: p for p in proxies}
+
+    def all(self):
+        return self.proxies
+
+    def num_available(self):
+        return len(self.proxies)
+
+    def wait_for(self, num_clients, timeout):
+        return False
+
+
+def _strategy_con_nodos(nodos):
+    repo, registry = _repo_and_registry()
+    run_id = repo.guardar_experimento(
+        nombre="exp-sel", hiperparametros={"num_rounds": 5, "dp_enabled": True, "nodos": nodos},
+        presupuesto_epsilon=8.0)
+    exp = repo.obtener_experimento(run_id)
+    return build_strategy(repo, registry, run_id, min_clients=3, total_rounds=5, exp=exp)
+
+
+def test_agregador_entrena_solo_con_los_nodos_elegidos():
+    """Con 4 nodos conectados y 2 elegidos en el panel, la ronda se reparte solo a
+    esos 2; el resto queda conectado pero ocioso."""
+    strategy = _strategy_con_nodos(["node_1", "node_3"])
+    cm = _FakeManager([_FakeProxy(f"c{i}", f"node_{i}") for i in (1, 2, 3, 4)])
+    params = ndarrays_to_parameters([np.zeros(2)])
+
+    fit = strategy.configure_fit(1, params, cm)
+    assert sorted(c.node_id for c, _ in fit) == ["node_1", "node_3"]
+    assert fit[0][1].config["nodos"] == "node_1,node_3"   # para el sigma del cliente
+    ev = strategy.configure_evaluate(1, params, cm)
+    assert sorted(c.node_id for c, _ in ev) == ["node_1", "node_3"]
+
+
+def test_agregador_espera_a_un_nodo_elegido_que_no_esta_conectado():
+    """Si falta un nodo elegido, no arranca la ronda con los que hay: espera. Al pedir
+    la detención desde el panel, deja de esperar y no reparte trabajo."""
+    strategy = _strategy_con_nodos(["node_1", "node_4"])
+    cm = _FakeManager([_FakeProxy("c1", "node_1"), _FakeProxy("c2", "node_2")])
+    llamadas = {"n": 0}
+
+    def wait_for(num_clients, timeout):
+        llamadas["n"] += 1
+        if llamadas["n"] == 2:                  # el operador detiene mientras espera
+            strategy.repo.solicitar_detencion(strategy.run_id)
+        return False
+    cm.wait_for = wait_for
+
+    fit = strategy.configure_fit(1, ndarrays_to_parameters([np.zeros(2)]), cm)
+    assert fit == []
+    assert llamadas["n"] >= 2
+
+
+def test_sigma_del_cliente_usa_solo_los_shards_del_experimento():
+    """El peor caso para sigma se busca entre los nodos que entrenan: sin node_2 (el
+    shard más chico) el sigma baja."""
+    from src.client.client import _shards_del_experimento, _manifest_train_sizes
+    todos = _manifest_train_sizes()
+    sel = _shards_del_experimento({"nodos": "node_1,node_3"})
+    assert set(sel) == {"node_1", "node_3"}
+    assert sel["node_1"] == todos["node_1"]
+    assert _shards_del_experimento({}) == todos          # sin selección: todos

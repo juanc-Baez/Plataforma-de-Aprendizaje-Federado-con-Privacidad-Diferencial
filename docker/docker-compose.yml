@@ -190,6 +190,7 @@ services:
       TFG_MODELS_DIR: /app/outputs
       GPU_LOCK_PATH: /tmp/gpu.lock
       TFG_SEED: "${TFG_SEED:-42}"
+      PYTHONUNBUFFERED: "1"                # el resumen aparece en `docker logs` al instante
     volumes:
       - ../data:/app/data:ro               # test set ChestX-ray14
       - gpu_lock:/tmp

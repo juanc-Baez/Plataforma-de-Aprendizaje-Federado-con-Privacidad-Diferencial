@@ -35,11 +35,12 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import flwr as fl
 import numpy as np
-from flwr.common import Metrics, parameters_to_ndarrays
+from flwr.common import (EvaluateIns, FitIns, GetPropertiesIns, Metrics,
+                         parameters_to_ndarrays)
 
 from src.common import config, db
 from src.common.db import MetricsRepository
@@ -77,8 +78,13 @@ class Aggregator(fl.server.strategy.FedAvg):
     """
 
     def __init__(self, repo: MetricsRepository, registry: NodeRegistry,
-                 run_id: str, presupuesto_epsilon: float = 10.0, **kwargs):
+                 run_id: str, presupuesto_epsilon: float = 10.0,
+                 nodos: Optional[List[str]] = None, **kwargs):
         super().__init__(**kwargs)
+        # Nodos que el operador eligio para ESTE experimento. None = todos los
+        # conectados (experimentos sin seleccion, p.ej. el modo one-shot por terminal).
+        self.nodos = list(nodos) if nodos else None
+        self._node_id_por_cid: Dict[str, str] = {}
         self.repo = repo
         self.registry = registry
         self.run_id = run_id
@@ -101,18 +107,65 @@ class Aggregator(fl.server.strategy.FedAvg):
             return True
         return False
 
+    def _node_id(self, client) -> Optional[str]:
+        """node_id institucional de una conexion Flower (el cid es efimero: cambia en
+        cada reconexion). Se pregunta una vez por conexion via get_properties."""
+        if client.cid not in self._node_id_por_cid:
+            try:
+                res = client.get_properties(GetPropertiesIns(config={}), timeout=30,
+                                            group_id=None)
+                self._node_id_por_cid[client.cid] = str(res.properties.get("node_id", ""))
+            except Exception as exc:  # noqa: BLE001 — conexion caida: se reintenta luego
+                log.warning("No se pudo identificar al cliente %s: %s", client.cid, exc)
+                return None
+        return self._node_id_por_cid[client.cid]
+
+    def _clientes_del_experimento(self, client_manager) -> list:
+        """Proxies de los nodos elegidos para el experimento. Espera hasta que esten
+        TODOS conectados (un nodo conectado pero no elegido queda ocioso). Devuelve []
+        si mientras tanto se pide cortar."""
+        faltantes_avisados = None
+        while True:
+            if self._debe_cortar():
+                return []
+            por_nodo = {}
+            for c in list(client_manager.all().values()):
+                nid = self._node_id(c)
+                if nid in self.nodos:
+                    por_nodo[nid] = c
+            faltan = [n for n in self.nodos if n not in por_nodo]
+            if not faltan:
+                return [por_nodo[n] for n in self.nodos]
+            if faltan != faltantes_avisados:
+                log.info("Esperando que se conecten los nodos del experimento: %s",
+                         ", ".join(faltan))
+                faltantes_avisados = faltan
+            # Despierta ante una conexion nueva o cada 10 s (re-chequea el corte).
+            client_manager.wait_for(client_manager.num_available() + 1, timeout=10)
+
     def configure_fit(self, server_round, parameters, client_manager):
         # Si hay que cortar, no se entrega trabajo a los clientes -> Flower no entrena
         # esa ronda (halt real, mid-run). Sirve para el corte por ε y por operador.
         if self._debe_cortar():
             log.info("Ronda %d: corte por %s -> sin entrenamiento.", server_round, self._stop_reason)
             return []
-        return super().configure_fit(server_round, parameters, client_manager)
+        if self.nodos is None:
+            return super().configure_fit(server_round, parameters, client_manager)
+        clientes = self._clientes_del_experimento(client_manager)
+        config_fit = self.on_fit_config_fn(server_round) if self.on_fit_config_fn else {}
+        fit_ins = FitIns(parameters, config_fit)
+        return [(c, fit_ins) for c in clientes]
 
     def configure_evaluate(self, server_round, parameters, client_manager):
         if self._debe_cortar():
             return []
-        return super().configure_evaluate(server_round, parameters, client_manager)
+        if self.nodos is None:
+            return super().configure_evaluate(server_round, parameters, client_manager)
+        clientes = self._clientes_del_experimento(client_manager)
+        config_ev = (self.on_evaluate_config_fn(server_round)
+                     if self.on_evaluate_config_fn else {})
+        ev_ins = EvaluateIns(parameters, config_ev)
+        return [(c, ev_ins) for c in clientes]
 
     def aggregate_fit(self, server_round, results, failures):
         if not results and self._stop_reason:
@@ -166,12 +219,14 @@ class Aggregator(fl.server.strategy.FedAvg):
             if epsilon_accumulated >= self.presupuesto_epsilon - 0.05:
                 self.budget_exceeded = True
 
-        # Nodos del padron que NO participaron esta ronda (se registran explicitos
-        # en vez de dejarlos ausentes, para no tener que interpolar despues).
+        # Nodos del experimento (o del padron, si no hubo seleccion) que NO participaron
+        # esta ronda: se registran explicitos en vez de dejarlos ausentes, para no tener
+        # que interpolar despues.
         presentes = {nm["node_id"] for nm in node_metrics}
-        for nodo in self.repo.listar_nodos():
-            if nodo["node_id"] not in presentes:
-                node_metrics.append({"node_id": nodo["node_id"], "participated": 0})
+        esperados = self.nodos or [n["node_id"] for n in self.repo.listar_nodos()]
+        for node_id in esperados:
+            if node_id not in presentes:
+                node_metrics.append({"node_id": node_id, "participated": 0})
 
         # Perdida global = promedio ponderado de las perdidas locales (FedAvg).
         tot = sum(n for n, _ in losses)
@@ -228,10 +283,26 @@ def build_strategy(repo: MetricsRepository, registry: NodeRegistry, run_id: str,
     # conocido, calculado externamente y fijado por variable de entorno). 0/ausente
     # = el cliente lo deriva dinamicamente del presupuesto (dp.compute_sigma_federado).
     noise_multiplier_override = float(hp.get("noise_multiplier", 0.0))
+    # Lote y LR del EXPERIMENTO (lo que el operador eligio en el panel, o el entorno en
+    # el modo one-shot). Viajan a los nodos en cada ronda: lo registrado en
+    # experiments.hiperparametros es lo que efectivamente se entrena.
+    batch_size = int(hp.get("batch_size", config.BATCH_SIZE))
+    learning_rate = float(hp.get("learning_rate", config.LR))
+    local_epochs = int(hp.get("local_epochs", config.LOCAL_EPOCHS))
+    # Nodos elegidos en el panel. Si hay seleccion, la federacion espera exactamente
+    # esos nodos (min_clients = cuantos son) y sigma se calcula solo sobre sus shards.
+    nodos = list(hp.get("nodos") or []) or None
+    if nodos:
+        min_clients = len(nodos)
 
     def fit_config(server_round: int) -> Dict:
         # Manda la ronda + el total al cliente para su schedule de LR (cosine decay).
-        c = {"server_round": server_round, "total_rounds": total_rounds}
+        c = {"server_round": server_round, "total_rounds": total_rounds,
+             "batch_size": batch_size, "learning_rate": learning_rate,
+             "local_epochs": local_epochs}
+        if nodos:
+            # Flower solo admite escalares en el config -> lista separada por comas.
+            c["nodos"] = ",".join(nodos)
         if dp_enabled:
             c.update({
                 "dp_enabled": True,
@@ -245,6 +316,7 @@ def build_strategy(repo: MetricsRepository, registry: NodeRegistry, run_id: str,
     return Aggregator(
         repo=repo, registry=registry, run_id=run_id,
         presupuesto_epsilon=presupuesto_epsilon,
+        nodos=nodos,
         fraction_fit=1.0,
         fraction_evaluate=1.0,
         min_fit_clients=min_clients,

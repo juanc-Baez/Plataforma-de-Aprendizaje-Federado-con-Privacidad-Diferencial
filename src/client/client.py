@@ -3,7 +3,7 @@ Nodo Flower (FederatedClient) — entrenamiento local de cada institución.
 
 Implementa NumPyClient:
   - get_parameters: pesos iniciales (init ImageNet preentrenado si cfg.PRETRAINED).
-  - fit: recibe los pesos globales y entrena cfg.LOCAL_EPOCHS localmente. Si el
+  - fit: recibe los pesos globales y entrena las epocas locales del experimento. Si el
     experimento tiene privacidad diferencial habilitada, entrena con DP-SGD
     (PrivacyEngine + BatchMemoryManager); si no, con Adam normal. Ambos casos
     usan BCEWithLogitsLoss + pos_weight.
@@ -76,6 +76,20 @@ def _manifest_train_sizes() -> Dict[str, int]:
     return _manifest_sizes_cache
 
 
+def _shards_del_experimento(config: Dict) -> Dict[str, int]:
+    """Tamanos de train de los nodos que participan en el experimento (los manda el
+    agregador en config["nodos"]). Sin seleccion explicita: todos los del manifest.
+    El peor caso para sigma se busca solo entre quienes realmente entrenan."""
+    sizes = _manifest_train_sizes()
+    nodos = [n for n in str(config.get("nodos", "")).split(",") if n]
+    if not nodos:
+        return sizes
+    faltan = [n for n in nodos if n not in sizes]
+    if faltan:
+        raise ValueError(f"Nodos sin shard en el manifest: {faltan}")
+    return {n: sizes[n] for n in nodos}
+
+
 class FederatedClient(fl.client.NumPyClient):
 
     def __init__(self, node_id: str):
@@ -90,6 +104,8 @@ class FederatedClient(fl.client.NumPyClient):
             generator=torch.Generator().manual_seed(cfg.SEED),
         )
         pin = cfg.PIN_MEMORY and self.device.type == "cuda"
+        self._pin = pin
+        self.batch_size = cfg.BATCH_SIZE
         self.train_loader = DataLoader(
             train_ds, batch_size=cfg.BATCH_SIZE, shuffle=True,
             num_workers=cfg.NUM_WORKERS, pin_memory=pin,
@@ -118,20 +134,43 @@ class FederatedClient(fl.client.NumPyClient):
         pw = np.clip(pw, 1.0, cfg.POS_WEIGHT_CAP)
         return torch.tensor(pw, dtype=torch.float32)
 
+    def _usar_batch_size(self, batch_size: int) -> None:
+        """Ajusta el lote de entrenamiento al del experimento (viene del agregador en el
+        config de fit). Rearma el DataLoader solo si cambia. Bajo DP el lote define la
+        tasa de muestreo del accountant y la relacion senal/ruido."""
+        if batch_size == self.batch_size:
+            return
+        log.info("%s: lote de entrenamiento %d -> %d (config del experimento).",
+                 self.node_id, self.batch_size, batch_size)
+        self.batch_size = batch_size
+        self.train_loader = DataLoader(
+            self.train_loader.dataset, batch_size=batch_size, shuffle=True,
+            num_workers=cfg.NUM_WORKERS, pin_memory=self._pin,
+            worker_init_fn=seed_worker,
+        )
+
     def _criterion(self) -> nn.Module:
         return nn.BCEWithLogitsLoss(pos_weight=self.pos_weight.to(self.device))
 
     @staticmethod
     def _lr_for_round(config: Dict) -> float:
-        """Cosine decay del LR a lo largo de las rondas (pico=cfg.LR, piso=5%). El
-        agregador manda server_round/total_rounds en el config de fit (on_fit_config_fn)."""
+        """Cosine decay del LR a lo largo de las rondas (pico=LR del experimento, piso=5%).
+        El agregador manda learning_rate y server_round/total_rounds en el config de fit
+        (on_fit_config_fn); sin learning_rate se usa el del entorno (cfg.LR)."""
+        base = float(config.get("learning_rate", cfg.LR))
         if not cfg.LR_SCHEDULE:
-            return cfg.LR
+            return base
         rnd   = int(config.get("server_round", 1))
         total = max(int(config.get("total_rounds", 1)), 1)
-        lr_min = cfg.LR * 0.05
+        lr_min = base * 0.05
         t = min(max(rnd - 1, 0), total)
-        return lr_min + (cfg.LR - lr_min) * 0.5 * (1 + math.cos(math.pi * t / total))
+        return lr_min + (base - lr_min) * 0.5 * (1 + math.cos(math.pi * t / total))
+
+    # ------------------------------------------------------------------
+    def get_properties(self, config: Dict) -> Dict:
+        # El agregador identifica a cada conexion por su node_id institucional para
+        # entrenar solo con los nodos elegidos en el experimento.
+        return {"node_id": self.node_id}
 
     # ------------------------------------------------------------------
     def get_parameters(self, config: Dict) -> List[np.ndarray]:
@@ -154,6 +193,13 @@ class FederatedClient(fl.client.NumPyClient):
         delta = float(config.get("delta", cfg.TARGET_DELTA))
         server_round = int(config.get("server_round", 1))
         total_rounds = int(config.get("total_rounds", 1))
+        # Lote del experimento (panel / one-shot). Debe fijarse ANTES de derivar sigma:
+        # el accountant depende de la tasa de muestreo batch/n_train.
+        self._usar_batch_size(int(config.get("batch_size", cfg.BATCH_SIZE)))
+        bs = self.batch_size
+        # Epocas locales del experimento. Bajo DP cada epoca suma pasos al accountant:
+        # sigma y epsilon se calculan con rondas x epocas (si no, se subestimaria epsilon).
+        epochs = max(1, int(config.get("local_epochs", cfg.LOCAL_EPOCHS)))
 
         sigma = float(config.get("noise_multiplier", 0.0))
         if dp_on and sigma <= 0.0:
@@ -164,7 +210,7 @@ class FederatedClient(fl.client.NumPyClient):
             # (leen el mismo manifest publico). Misma formula que scripts/compute_sigma.py.
             presupuesto = float(config.get("presupuesto_epsilon", cfg.PRESUPUESTO_EPS))
             sigma = compute_sigma_federado(
-                _manifest_train_sizes(), presupuesto, delta, total_rounds, cfg.BATCH_SIZE)
+                _shards_del_experimento(config), presupuesto, delta, total_rounds * epochs, bs)
 
         lr = self._lr_for_round(config)
         if dp_on and cfg.DP_PARTIAL:
@@ -172,7 +218,9 @@ class FederatedClient(fl.client.NumPyClient):
             # solo head+GN affine (d~17k). Imprescindible: DP full-model (11M) colapsa por
             # el ruido ~sqrt(d). LR de cabeza ALTO (pocos params + ruido lo requieren).
             set_finetune_scope(model)
-            lr = lr * (cfg.DP_HEAD_LR / cfg.LR)   # escala el cosine al LR de cabeza
+            # Escala el cosine al LR de cabeza, proporcional al LR del experimento:
+            # con el LR de referencia (1e-3) el pico queda en DP_HEAD_LR (5e-2, como en la tesis).
+            lr = lr * (cfg.DP_HEAD_LR / cfg.LR)
             optimizer = torch.optim.Adam(
                 [p for p in model.parameters() if p.requires_grad], lr=lr)
         else:
@@ -201,7 +249,7 @@ class FederatedClient(fl.client.NumPyClient):
                 with BatchMemoryManager(data_loader=dp_loader,
                                         max_physical_batch_size=cfg.MAX_PHYS_BATCH,
                                         optimizer=optimizer) as safe_loader:
-                    for _ in range(cfg.LOCAL_EPOCHS):
+                    for _ in range(epochs):
                         for imgs, labels in safe_loader:
                             imgs, labels = imgs.to(self.device), labels.to(self.device)
                             optimizer.zero_grad()
@@ -212,11 +260,11 @@ class FederatedClient(fl.client.NumPyClient):
                             n_batches  += 1
                 # epsilon ACUMULADA del cliente (cuenta total = server_round * pasos/epoca).
                 n_train = len(self.train_loader.dataset)
-                total_steps = server_round * steps_por_epoca(n_train, cfg.BATCH_SIZE)
+                total_steps = server_round * epochs * steps_por_epoca(n_train, bs)
                 epsilon_local = cumulative_epsilon(
-                    sigma, cfg.BATCH_SIZE / n_train, total_steps, delta)
+                    sigma, bs / n_train, total_steps, delta)
             else:
-                for _ in range(cfg.LOCAL_EPOCHS):
+                for _ in range(epochs):
                     for imgs, labels in self.train_loader:
                         imgs, labels = imgs.to(self.device), labels.to(self.device)
                         optimizer.zero_grad()
@@ -237,7 +285,7 @@ class FederatedClient(fl.client.NumPyClient):
             torch.cuda.empty_cache()
             # Tiempo de entrenamiento y VRAM pico por nodo/ronda (util para diagnostico).
             log.info("%s: fit OK | loss=%.4f | lr=%.2e | epochs=%d | batch=%d | t=%.1fs | VRAM_pico=%.2fGB%s",
-                     self.node_id, avg_loss, lr, cfg.LOCAL_EPOCHS, cfg.BATCH_SIZE, train_time, peak_vram,
+                     self.node_id, avg_loss, lr, epochs, bs, train_time, peak_vram,
                      f" | eps={epsilon_local:.3f}" if epsilon_local is not None else "")
 
         metrics = {"loss": avg_loss, "node_id": self.node_id}

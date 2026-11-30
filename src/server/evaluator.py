@@ -213,10 +213,13 @@ def main(daemon: bool = False, poll: float = 5.0) -> None:
 
     # Modo DAEMON: espera que el panel marque solicitar_evaluacion=1 sobre un
     # experimento terminal, evalua, y sigue esperando la proxima orden.
+    # El nombre del artefacto es POR EXPERIMENTO (modelo_<run_id>_seed42.pth): una etiqueta
+    # fija haria que cada evaluacion pedida desde el panel pisara la anterior, incluidos
+    # los modelos de referencia de la tesis (modelo_baseline_sinDP_seed42.pth, etc.).
     while True:
         run_id = _resolver_run_id_daemon(repo, poll)
         log.info("Orden de evaluación recibida: run_id='%s'.", run_id)
-        _evaluar_run(repo, run_id, seed, model_tag)
+        _evaluar_run(repo, run_id, seed, run_id)
         log.info("Evaluación de '%s' finalizada. Volviendo a esperar órdenes.", run_id)
 
 

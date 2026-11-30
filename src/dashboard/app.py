@@ -1,7 +1,6 @@
 """
 Panel de operación y monitoreo — Plataforma FL con Privacidad Diferencial.
 """
-import hashlib
 import json
 import sys
 import tempfile
@@ -10,6 +9,8 @@ import uuid
 from pathlib import Path
 
 import altair as alt
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 import pandas as pd
 import streamlit as st
 
@@ -182,6 +183,9 @@ def vista_monitoreo() -> None:
     node_mets  = repo.obtener_metricas_nodo(run_id)
     ev         = repo.obtener_evaluacion(run_id)
     nodos_all  = repo.listar_nodos()
+    # Nodos de ESTE experimento (los elegidos en Configuración). Experimentos viejos,
+    # sin selección guardada, usan todo el padrón.
+    nodos_exp  = exp["hiperparametros"].get("nodos") or [n["node_id"] for n in nodos_all]
     estado     = exp["estado"]
     presupuesto = float(exp.get("presupuesto_epsilon") or 10.0)
     es_dp      = exp.get("noise_multiplier") is not None
@@ -191,7 +195,7 @@ def vista_monitoreo() -> None:
     with h_l:
         st.title("Monitoreo del entrenamiento")
         fecha = (exp.get("fecha_inicio") or "")[:16].replace("T", " ")
-        st.caption(f"{run_id}  ·  {len(nodos_all)} nodos  ·  iniciado {fecha}")
+        st.caption(f"{run_id}  ·  {len(nodos_exp)} nodos ({', '.join(nodos_exp)})  ·  iniciado {fecha}")
     with h_r:
         st.markdown("<div style='padding-top:12px'>", unsafe_allow_html=True)
         _badge(estado)
@@ -229,6 +233,9 @@ def vista_monitoreo() -> None:
 
     if exp.get("motivo_finalizacion"):
         st.error(f"Motivo de finalización: {exp['motivo_finalizacion']}")
+
+    if estado == "en_curso" and rol == "operador":
+        _verificacion_nodos()
 
     st.markdown("---")
 
@@ -280,8 +287,8 @@ def vista_monitoreo() -> None:
         k3.metric("ε consumido", "— sin DP")
     k4.metric(
         "Nodos última ronda",
-        f"{nodos_ult} / {len(nodos_all)}",
-        "Todos activos" if nodos_ult == len(nodos_all) > 0 else None,
+        f"{nodos_ult} / {len(nodos_exp)}",
+        "Todos activos" if nodos_ult == len(nodos_exp) > 0 else None,
     )
 
     st.markdown("---")
@@ -548,12 +555,76 @@ def vista_monitoreo() -> None:
                     # tabla comparación de condiciones
                     _tabla_comparacion(eps_actual)
 
-    # auto-refresh cada 30 segundos si está en_curso
+    # auto-refresh cada 30 segundos si está en_curso. Un fragment con run_every
+    # dispara el rerun SIN bloquear la ejecución: con un sleep al final, la corrida
+    # nunca terminaba y Streamlit no limpiaba los elementos viejos (quedaban
+    # difuminados, p.ej. el formulario de login tras ingresar).
     if estado == "en_curso":
         st.markdown("---")
         st.caption("Refrescando automáticamente cada 30 segundos...")
-        time.sleep(30)
+        st.session_state["_monitoreo_render"] = time.time()
+        _auto_refresh()
+
+
+@st.fragment(run_every=30)
+def _auto_refresh() -> None:
+    # La primera ejecución ocurre dentro del render completo (no hace nada); las
+    # siguientes, cada 30 s, refrescan toda la página.
+    if time.time() - st.session_state.get("_monitoreo_render", 0) >= 25:
         st.rerun()
+
+
+def _verificacion_nodos() -> None:
+    """Botón de verificación/recuperación de nodos. El panel no toca Docker: deja
+    una solicitud en la DB y el servicio supervisor la atiende."""
+    c_txt, c_btn = st.columns([3, 1])
+    c_txt.caption(
+        "Si el entrenamiento no avanza de ronda durante varios minutos, es posible "
+        "que algún nodo se haya detenido. Podés verificarlo y recuperarlo desde acá."
+    )
+    if c_btn.button("Verificar nodos", use_container_width=True):
+        check_id = repo.solicitar_verificacion_nodos()
+        st.session_state["node_check_id"] = check_id
+        with st.spinner("Verificando el estado de los nodos…"):
+            for _ in range(20):
+                chk = repo.obtener_verificacion(check_id)
+                if chk and chk["estado"] in ("completada", "fallida"):
+                    break
+                time.sleep(1)
+
+    check_id = st.session_state.get("node_check_id")
+    chk = repo.obtener_verificacion(check_id) if check_id else None
+    if not chk:
+        return
+    if chk["estado"] in ("pendiente", "en_proceso"):
+        st.warning("La verificación no pudo completarse: el servicio de supervisión "
+                   "no está respondiendo. Intentá nuevamente en unos minutos.")
+        return
+    hora = (chk.get("completado_en") or "")[11:16]
+    res = chk.get("resultado") or {}
+    if chk["estado"] == "fallida" or res.get("error"):
+        st.error("No se pudo completar la verificación de los nodos.")
+        return
+
+    nodos = res.get("nodos", [])
+    reiniciados = [n for n in nodos if n["accion"] == "reiniciado"]
+    con_error = [n for n in nodos if n["accion"] == "error"]
+    if not nodos:
+        st.warning("No se encontraron nodos para verificar.")
+    elif con_error:
+        st.error("No se pudo recuperar: "
+                 + ", ".join(n["node_id"] for n in con_error)
+                 + ". Contactá al administrador de la plataforma.")
+    elif reiniciados:
+        nombres = ", ".join(n["node_id"] for n in reiniciados)
+        motivo = (" Se había detenido por falta de memoria en el equipo."
+                  if any(n["sin_memoria"] for n in reiniciados) else "")
+        st.success(f"Se reinició {nombres}. Se volverá a sumar al entrenamiento "
+                   f"en unos instantes.{motivo}")
+    else:
+        st.success(f"Los {len(nodos)} nodos están activos (verificado {hora} UTC). "
+                   "Si la ronda sigue sin avanzar, puede estar procesándose: con "
+                   "privacidad diferencial cada ronda tarda varios minutos.")
 
 
 def _tabla_comparacion(eps_final) -> None:
@@ -694,14 +765,23 @@ def vista_nodos() -> None:
                 if not node_id_in or cert is None:
                     st.error("Completá el identificador y subí el certificado.")
                 else:
-                    huella = "SHA256:" + hashlib.sha256(cert.read()).hexdigest()
+                    # Huella del CERTIFICADO (SHA-256 del DER), igual que NodeRegistry al
+                    # sembrar el padrón desde certs/: el mismo nodo tiene la misma huella
+                    # se dé de alta por donde se dé.
                     try:
-                        repo.registrar_nodo(node_id_in.strip(), huella)
-                        st.success(f"Nodo **{node_id_in}** registrado.")
-                        st.session_state["show_alta"] = False
-                        st.rerun()
-                    except db.NodeAlreadyExists:
-                        st.error("El nodo ya está registrado.")
+                        c509 = x509.load_pem_x509_certificate(cert.getvalue())
+                    except ValueError:
+                        c509 = None
+                        st.error("El archivo no es un certificado X.509 válido.")
+                    if c509 is not None:
+                        huella = "SHA256:" + c509.fingerprint(hashes.SHA256()).hex(":")
+                        try:
+                            repo.registrar_nodo(node_id_in.strip(), huella)
+                            st.success(f"Nodo **{node_id_in}** registrado.")
+                            st.session_state["show_alta"] = False
+                            st.rerun()
+                        except db.NodeAlreadyExists:
+                            st.error("El nodo ya está registrado.")
             if cb.button("Cancelar", use_container_width=True):
                 st.session_state["show_alta"] = False
                 st.rerun()
@@ -771,11 +851,17 @@ def vista_configurar() -> None:
             max_grad = d2.number_input("Norma máxima de gradiente", 0.1, 10.0, 1.0)
             st.text_input(
                 "Multiplicador de ruido (σ)",
-                value="Calculado externamente según el presupuesto ε",
+                value="Automático según ε, tamaño de batch, rondas y épocas",
                 disabled=True,
-                help="σ fijo para todo el entrenamiento. Se calcula con scripts/compute_sigma.py.",
+                help="σ fijo para todo el entrenamiento. Cada nodo lo calcula al iniciar, "
+                     "de modo que el presupuesto ε alcance justo para todas las rondas.",
             )
             st.caption("Mayor σ → más ruido → mejor privacidad, menor precisión.")
+            if batch < 256:
+                st.warning(
+                    f"Con privacidad diferencial se recomienda un batch de 256. Con {batch}, "
+                    "el ruido pesa mucho más en cada paso y el modelo apenas aprende."
+                )
         else:
             eps = None
             max_grad = 1.0
@@ -800,6 +886,9 @@ def vista_configurar() -> None:
     st.markdown("---")
     b1, _ = st.columns([2, 5])
     if b1.button("Crear entrenamiento", type="primary", use_container_width=True):
+        if len(seleccionados) < 2:
+            st.error("Seleccioná al menos 2 nodos: con uno solo no hay federación.")
+            return
         hp = {
             "num_rounds":    int(rondas),
             "learning_rate": float(lr),
@@ -808,6 +897,7 @@ def vista_configurar() -> None:
             "max_grad_norm": float(max_grad),
             "dp_enabled":    bool(usar_dp),
             "delta":         1e-5,
+            "nodos":         seleccionados,
         }
         try:
             run_id = repo.guardar_experimento(

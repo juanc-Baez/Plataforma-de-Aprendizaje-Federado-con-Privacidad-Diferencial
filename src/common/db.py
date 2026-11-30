@@ -187,6 +187,18 @@ CREATE TABLE IF NOT EXISTS users (
     password_changed_at TEXT,
     created_at          TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- NODE_CHECKS: verificaciones de nodos pedidas desde el panel. El panel INSERTA
+-- una solicitud 'pendiente'; el supervisor (daemon) la toma, revisa los contenedores
+-- de los nodos, reinicia los caidos y guarda el resultado (JSON) como 'completada'.
+CREATE TABLE IF NOT EXISTS node_checks (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    estado        TEXT NOT NULL DEFAULT 'pendiente'
+                  CHECK (estado IN ('pendiente', 'en_proceso', 'completada', 'fallida')),
+    solicitado_en TEXT NOT NULL,
+    completado_en TEXT,
+    resultado     TEXT
+);
 """
 
 # Migraciones aditivas para bases YA creadas (CREATE TABLE IF NOT EXISTS no altera una
@@ -418,6 +430,62 @@ def get_pending_evaluation() -> Optional[Dict]:
             return None
         d = dict(row)
         d["hiperparametros"] = json.loads(d["hiperparametros"] or "{}")
+        return d
+
+
+# ----------------------------------------------------------------------
+# NODE_CHECKS — verificacion/recuperacion de nodos (panel -> supervisor daemon)
+# ----------------------------------------------------------------------
+def solicitar_verificacion_nodos() -> int:
+    """El panel pide verificar los nodos. NO toca Docker; el supervisor lo pollea.
+    Si ya hay una solicitud sin resolver, la reutiliza (evita encolar duplicados)."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id FROM node_checks WHERE estado IN ('pendiente', 'en_proceso') "
+            "ORDER BY id DESC LIMIT 1").fetchone()
+        if row:
+            return int(row["id"])
+        cur = conn.execute(
+            "INSERT INTO node_checks (estado, solicitado_en) VALUES ('pendiente', ?)",
+            (_now(),))
+        conn.commit()
+        return int(cur.lastrowid)
+
+
+def tomar_verificacion_pendiente() -> Optional[int]:
+    """El supervisor toma la solicitud pendiente mas antigua de forma ATOMICA
+    (pendiente -> en_proceso). Devuelve su id, o None si no hay ninguna."""
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id FROM node_checks WHERE estado = 'pendiente' "
+            "ORDER BY id LIMIT 1").fetchone()
+        if not row:
+            return None
+        cur = conn.execute(
+            "UPDATE node_checks SET estado = 'en_proceso' "
+            "WHERE id = ? AND estado = 'pendiente'", (row["id"],))
+        conn.commit()
+        return int(row["id"]) if cur.rowcount == 1 else None
+
+
+def completar_verificacion(check_id: int, resultado: Dict, ok: bool = True) -> None:
+    """El supervisor guarda el resultado de la verificacion."""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE node_checks SET estado = ?, completado_en = ?, resultado = ? "
+            "WHERE id = ?",
+            ("completada" if ok else "fallida", _now(),
+             json.dumps(resultado, ensure_ascii=False), check_id))
+        conn.commit()
+
+
+def get_node_check(check_id: int) -> Optional[Dict]:
+    with get_conn(readonly=True) as conn:
+        row = conn.execute("SELECT * FROM node_checks WHERE id = ?", (check_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["resultado"] = json.loads(d["resultado"]) if d["resultado"] else None
         return d
 
 
@@ -776,6 +844,19 @@ class MetricsRepository:
 
     def consumir_evaluacion(self, run_id: str) -> bool:
         return consumir_evaluacion(run_id)
+
+    # --- verificacion de nodos (panel -> supervisor daemon) ---
+    def solicitar_verificacion_nodos(self) -> int:
+        return solicitar_verificacion_nodos()
+
+    def tomar_verificacion_pendiente(self) -> Optional[int]:
+        return tomar_verificacion_pendiente()
+
+    def completar_verificacion(self, check_id: int, resultado: Dict, ok: bool = True) -> None:
+        completar_verificacion(check_id, resultado, ok)
+
+    def obtener_verificacion(self, check_id: int) -> Optional[Dict]:
+        return get_node_check(check_id)
 
     # --- exportacion del historial como artefacto SQLite autocontenido ---
     def exportar_historial(self, run_id: str, dest: Optional[Path] = None) -> Path:

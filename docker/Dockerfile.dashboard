@@ -5,11 +5,13 @@ FROM python:3.10-slim
 
 WORKDIR /app
 
-# streamlit arrastra pandas/altair/pyarrow; bcrypt para los hashes de auth.
+# streamlit arrastra pandas/altair/pyarrow; bcrypt para los hashes de auth;
+# cryptography para la huella X.509 del alta de nodos (misma que NodeRegistry).
 COPY requirements.txt .
 RUN pip install --no-cache-dir \
         streamlit==1.58.0 \
-        bcrypt==5.0.0
+        bcrypt==5.0.0 \
+        cryptography==46.0.7
 
 COPY src/ src/
 

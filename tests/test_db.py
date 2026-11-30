@@ -173,3 +173,26 @@ def test_exportar_historial_produce_db_autocontenida(tmp_path):
     assert len(exps) == 1 and exps[0]["run_id"] == run_id
     assert len(rondas) == 1 and rondas[0]["loss_global"] == 0.2
     assert len(nm) == 1 and nm[0]["node_id"] == "node_1"
+
+
+def test_verificacion_nodos_ciclo_solicitar_tomar_completar():
+    """Panel -> supervisor: la solicitud se toma una sola vez (atómica) y el
+    resultado vuelve deserializado al panel."""
+    repo = _repo()
+    check_id = repo.solicitar_verificacion_nodos()
+    assert repo.obtener_verificacion(check_id)["estado"] == "pendiente"
+    # Un segundo click mientras está sin resolver NO encola otra solicitud.
+    assert repo.solicitar_verificacion_nodos() == check_id
+
+    assert repo.tomar_verificacion_pendiente() == check_id
+    assert repo.tomar_verificacion_pendiente() is None   # ya tomada
+    assert repo.obtener_verificacion(check_id)["estado"] == "en_proceso"
+
+    resultado = {"nodos": [{"node_id": "node_1", "accion": "reiniciado",
+                            "sin_memoria": True, "error": None}]}
+    repo.completar_verificacion(check_id, resultado)
+    chk = repo.obtener_verificacion(check_id)
+    assert chk["estado"] == "completada"
+    assert chk["resultado"] == resultado
+    # Resuelta la anterior, un nuevo click crea una solicitud nueva.
+    assert repo.solicitar_verificacion_nodos() != check_id
