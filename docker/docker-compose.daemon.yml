@@ -23,17 +23,22 @@ services:
   evaluator:
     command: ["--daemon", "--poll", "5"]
 
+  # TFG_CONNECT_MAX_WAIT: sin esto el nodo se cierra tras 1200 s esperando una
+  # corrida (valor por defecto del cliente). Una semana cubre cualquier espera.
   node_1:
     environment:
       TFG_CLIENT_DAEMON: "1"
+      TFG_CONNECT_MAX_WAIT: "604800"
 
   node_2:
     environment:
       TFG_CLIENT_DAEMON: "1"
+      TFG_CONNECT_MAX_WAIT: "604800"
 
   node_3:
     environment:
       TFG_CLIENT_DAEMON: "1"
+      TFG_CONNECT_MAX_WAIT: "604800"
 
   # Supervisor de nodos: atiende el boton "Verificar nodos" del panel (flag en
   # node_checks). Revisa los contenedores de los nodos y arranca los que se cayeron
