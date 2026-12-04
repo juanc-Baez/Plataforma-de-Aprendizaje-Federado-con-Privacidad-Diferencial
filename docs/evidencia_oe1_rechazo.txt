@@ -1,0 +1,4 @@
+# 04/12/2026 09:27 · certificado autofirmado CN=nodo-ajeno-092703, no firmado por la autoridad del consorcio
+# Respuesta al cliente: TLSv1.3, HTTP/1.1 400 Bad Request (The SSL certificate error)
+2026-12-04T12:27:05+00:00 nodo_DN="CN=nodo-ajeno-092703" verify=FAILED:self-signed certificate proto=TLSv1.3
+
