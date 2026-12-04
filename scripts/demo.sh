@@ -2,7 +2,7 @@
 # demo.sh — Levanta y controla el sistema completo (panel + agregador + nodos +
 # evaluador + supervisor) con las imagenes ya construidas: no necesita internet.
 #
-# Uso: bash scripts/demo.sh [subir|estado|mtls|logs|bajar]
+# Uso: bash scripts/demo.sh [up|estado|mtls|logs|down]
 #
 # Si se modifica codigo en src/, reconstruir antes (requiere conexion):
 #   docker compose -f docker/docker-compose.yml -f docker/docker-compose.daemon.yml \
@@ -13,8 +13,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 DC=(docker compose -f docker/docker-compose.yml -f docker/docker-compose.daemon.yml --profile tools)
 
-case "${1:-subir}" in
-    subir)
+case "${1:-up}" in
+    up)
         "${DC[@]}" up -d --no-build
         echo "Esperando al panel..."
         for _ in $(seq 1 60); do
@@ -31,6 +31,6 @@ case "${1:-subir}" in
     estado) "${DC[@]}" ps -a --format '{{.Service}}\t{{.Status}}' ;;
     mtls)   "${DC[@]}" logs --no-log-prefix aggregator_proxy | grep 'verify=' | tail -n 6 ;;
     logs)   "${DC[@]}" logs -f --tail 30 aggregator evaluator supervisor dashboard ;;
-    bajar)  "${DC[@]}" stop ;;
-    *)      echo "Uso: bash scripts/demo.sh [subir|estado|mtls|logs|bajar]" >&2; exit 1 ;;
+    down)   "${DC[@]}" stop ;;
+    *)      echo "Uso: bash scripts/demo.sh [up|estado|mtls|logs|down]" >&2; exit 1 ;;
 esac

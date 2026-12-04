@@ -32,7 +32,3 @@ outputs/
 
 # Sistema
 .DS_Store
-
-# Documentos de trabajo internos — no forman parte de la entrega
-INFORME_DIVERGENCIAS.md
-PLAN_CORRECCION.md
