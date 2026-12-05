@@ -123,7 +123,6 @@ def vista_login() -> None:
                         st.rerun()
                     else:
                         st.error(r.error)
-        st.caption("Primer ingreso: usuario `operador` · contraseña `Operador123!`")
 
 
 def vista_cambio_password() -> None:
