@@ -187,7 +187,10 @@ def vista_monitoreo() -> None:
     nodos_exp  = exp["hiperparametros"].get("nodos") or [n["node_id"] for n in nodos_all]
     estado     = exp["estado"]
     presupuesto = float(exp.get("presupuesto_epsilon") or 10.0)
-    es_dp      = exp.get("noise_multiplier") is not None
+    # DP según lo configurado: el σ (noise_multiplier) se guarda recién al cerrar la
+    # ronda 1. Las corridas sin dp_enabled en hiperparametros siguen usando el σ.
+    es_dp      = bool(exp["hiperparametros"].get(
+        "dp_enabled", exp.get("noise_multiplier") is not None))
 
     # ── header ────────────────────────────────────────────────────────────────
     h_l, h_r = st.columns([3, 1])
@@ -278,9 +281,10 @@ def vista_monitoreo() -> None:
         f"{delta_loss:+.3f}" if delta_loss is not None else None,
         delta_color="inverse",
     )
-    if es_dp and eps_actual is not None:
-        pct = eps_actual / presupuesto * 100
-        k3.metric("ε consumido", f"{eps_actual:.2f}",
+    if es_dp:
+        eps_kpi = eps_actual if eps_actual is not None else 0.0
+        pct = eps_kpi / presupuesto * 100
+        k3.metric("ε consumido", f"{eps_kpi:.2f}",
                   f"{pct:.0f}% del presupuesto ({presupuesto:.1f})")
     else:
         k3.metric("ε consumido", "— sin DP")
@@ -354,8 +358,11 @@ def vista_monitoreo() -> None:
             {"ronda": r["numero_ronda"], "ε acumulado": r["epsilon_accumulated"]}
             for r in rounds if r.get("epsilon_accumulated") is not None
         ]
-        if not es_dp or not eps_rows:
+        if not es_dp:
             st.info("Este entrenamiento no utiliza privacidad diferencial.")
+        elif not eps_rows:
+            st.info(f"Privacidad diferencial activa (presupuesto ε {presupuesto:.1f}). "
+                    "El consumo y σ se muestran al cerrar la primera ronda.")
         else:
             c_ch, c_card = st.columns([2, 1])
             with c_ch:
@@ -388,7 +395,7 @@ def vista_monitoreo() -> None:
                 st.subheader("Estado de privacidad")
                 if eps_actual is not None:
                     pct = eps_actual / presupuesto * 100
-                    if pct >= 100:
+                    if pct >= 100 or estado == db.ESTADO_DETENIDO_PRIVACIDAD:
                         st.error("Presupuesto agotado")
                     elif pct >= 80:
                         st.warning("Cerca del límite")
