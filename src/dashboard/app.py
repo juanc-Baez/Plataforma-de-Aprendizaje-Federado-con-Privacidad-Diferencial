@@ -27,12 +27,14 @@ st.set_page_config(
     menu_items={},
 )
 
-# Ocultar botón Deploy y decoración de Streamlit
+# Ocultar botón Deploy y decoración de Streamlit, y el aviso «Press Enter to…» de
+# los campos (en los de contraseña se superpone con el botón de mostrar/ocultar)
 st.markdown("""
 <style>
 [data-testid="stAppDeployButton"] {display:none !important;}
 [data-testid="stToolbarActions"]  {display:none !important;}
 [data-testid="stDecoration"]      {display:none !important;}
+[data-testid="InputInstructions"] {display:none !important;}
 .stAppDeployButton                {display:none !important;}
 #MainMenu                         {visibility:hidden;}
 footer                            {visibility:hidden;}
