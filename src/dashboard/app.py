@@ -666,9 +666,7 @@ def vista_nodos() -> None:
     rol = st.session_state["rol"]
     st.title("Nodos del consorcio")
     st.caption(
-        "Padrón de instituciones autorizadas a participar en el entrenamiento federado. "
-        "Cada nodo se autentica mediante un certificado X.509 firmado por la autoridad "
-        "certificadora del consorcio."
+        "Padrón de instituciones autorizadas a participar en el entrenamiento federado."
     )
 
     nodos = repo.listar_nodos()
