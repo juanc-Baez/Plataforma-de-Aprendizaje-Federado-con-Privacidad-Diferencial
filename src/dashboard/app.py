@@ -28,10 +28,10 @@ OUT = Path(__file__).resolve().parents[2] / "outputs"
 HORA_ARG = timezone(timedelta(hours=-3))
 
 
-def _hora_local(iso: str) -> str:
-    """Hora HH:MM en hora argentina de una fecha ISO en UTC guardada en la base."""
+def _hora_local(iso: str, formato: str = "%H:%M") -> str:
+    """Fecha ISO en UTC de la base, pasada a hora argentina con el formato indicado."""
     try:
-        return datetime.fromisoformat(iso).astimezone(HORA_ARG).strftime("%H:%M")
+        return datetime.fromisoformat(iso).astimezone(HORA_ARG).strftime(formato)
     except (TypeError, ValueError):
         return ""
 
@@ -213,7 +213,7 @@ def vista_monitoreo() -> None:
     h_l, h_r = st.columns([3, 1])
     with h_l:
         st.title("Monitoreo del entrenamiento")
-        fecha = (exp.get("fecha_inicio") or "")[:16].replace("T", " ")
+        fecha = _hora_local(exp.get("fecha_inicio"), "%Y-%m-%d %H:%M")
         st.caption(f"{run_id}  ·  {len(nodos_exp)} nodos ({', '.join(nodos_exp)})  ·  iniciado {fecha}")
     with h_r:
         st.markdown("<div style='padding-top:12px'>", unsafe_allow_html=True)
@@ -288,7 +288,7 @@ def vista_monitoreo() -> None:
 
     k1, k2, k3, k4 = st.columns(4)
     k1.metric(
-        "Precisión global (AUC)",
+        "AUC macro (validación)",
         f"{ultima_auc:.3f}" if ultima_auc is not None else "—",
         f"{delta_auc:+.3f}" if delta_auc is not None else None,
     )
@@ -503,23 +503,28 @@ def vista_monitoreo() -> None:
     ESTADOS_EVALUABLES = (db.ESTADO_COMPLETADO, db.ESTADO_DETENIDO_PRIVACIDAD,
                          db.ESTADO_DETENIDO_OPERADOR)
     with tab_eval:
+        # El evaluador baja el pedido de la base al tomarlo, antes de evaluar. Para no
+        # volver a mostrar el botón mientras evalúa, el panel recuerda cuándo lo pidió
+        # (hasta 5 minutos; si para entonces no hay resultado, el botón vuelve).
+        pedida = st.session_state.get("_eval_pedida", {}).get(run_id, 0)
+        evaluando = time.time() - pedida < 300
         if not ev:
             if estado not in ESTADOS_EVALUABLES:
                 st.info("La evaluación estará disponible cuando el entrenamiento finalice.")
-            elif exp.get("solicitar_evaluacion"):
-                st.info(
-                    "Evaluación en cola. El servicio evaluador la tomará en breve; "
-                    "este panel se actualiza automáticamente."
-                )
+            elif exp.get("solicitar_evaluacion") or evaluando:
+                st.info("Evaluación en curso sobre el test global. "
+                        "El resultado se muestra al finalizar.")
                 if st.button("Refrescar", key="refrescar_eval"):
                     st.rerun()
+                st.session_state["_eval_render"] = time.time()
+                _refresco_evaluacion()
             elif rol != "operador":
                 st.info("El entrenamiento finalizó. La evaluación la solicita el Operador.")
             else:
                 st.info("El entrenamiento finalizó. Podés solicitar la evaluación sobre el test global.")
                 if st.button("Solicitar evaluación", type="primary", use_container_width=True):
                     repo.solicitar_evaluacion(run_id)
-                    st.success("Evaluación solicitada.")
+                    st.session_state.setdefault("_eval_pedida", {})[run_id] = time.time()
                     st.rerun()
         else:
             auc_pp = ev.get("auc_por_patologia") or {}
@@ -529,7 +534,7 @@ def vista_monitoreo() -> None:
             arq = ev.get("arquitectura", "ResNet-18")
             a1.metric("Arquitectura", arq.split("(")[0].strip())
             a2.metric("Parámetros", f"{ev.get('num_parametros', 0):,}")
-            fecha_ev = (ev.get("timestamp_evaluacion") or "")[:16].replace("T", " ")
+            fecha_ev = _hora_local(ev.get("timestamp_evaluacion"), "%Y-%m-%d %H:%M")
             a3.metric("Fecha de evaluación", fecha_ev)
 
             raw_path = ev.get("path_modelo_exportado") or ""
@@ -596,12 +601,18 @@ def _auto_refresh() -> None:
         st.rerun()
 
 
+@st.fragment(run_every=5)
+def _refresco_evaluacion() -> None:
+    # Igual que _auto_refresh, cada 5 s mientras se espera el resultado de la evaluación.
+    if time.time() - st.session_state.get("_eval_render", 0) >= 4:
+        st.rerun()
+
+
 def _verificacion_nodos() -> None:
     """Botón "Verificar nodos": deja el pedido en la base y lo atiende el supervisor."""
     c_txt, c_btn = st.columns([3, 1])
     c_txt.caption(
-        "Si el entrenamiento no avanza de ronda durante varios minutos, es posible "
-        "que algún nodo se haya detenido. Podés verificarlo y recuperarlo desde acá."
+        "Verifica el estado de cada nodo y reinicia los que estén detenidos."
     )
     if c_btn.button("Verificar nodos", use_container_width=True):
         check_id = repo.solicitar_verificacion_nodos()
@@ -905,7 +916,7 @@ def vista_configurar() -> None:
     b1, _ = st.columns([2, 5])
     if b1.button("Crear entrenamiento", type="primary", use_container_width=True):
         if len(seleccionados) < 2:
-            st.error("Seleccioná al menos 2 nodos: con uno solo no hay federación.")
+            st.error("Se requieren al menos 2 nodos para el entrenamiento federado.")
             return
         hp = {
             "num_rounds":    int(rondas),
