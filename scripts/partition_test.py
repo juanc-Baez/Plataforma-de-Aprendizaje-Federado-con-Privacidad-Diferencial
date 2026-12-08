@@ -1,24 +1,14 @@
 #!/usr/bin/env python3
 """
-Particiona el TEST GLOBAL en test sets por nodo (test_node_1/2/3) para la evaluacion
-cruzada que mide el costo del aislamiento.
+Divide el test global en un test por nodo (test_node_1/2/3) para la evaluación cruzada.
 
-ADITIVO: NO toca los shards de entrenamiento (node_1/2/3) ni el test global (test).
-Solo AGREGA las claves test_node_1/2/3 al manifest. Lee los parametros del propio
-manifest (_meta.home_node, p_home, node_ratios, pathologies) para replicar EXACTAMENTE
-el mismo proceso de ruteo que produjo los shards de train -> cada test_node_i tiene la
-misma distribucion que train_node_i (in-distribution en la diagonal; out fuera de ella).
+Solo agrega esas claves al manifest; los shards de train y el test global no se
+tocan. Reparte los pacientes del test con la misma regla y los mismos parámetros
+que partition.py (los lee del manifest), así cada test_node_i se parece a su shard
+de train. A diferencia de partition.py usa el test completo, sin recortar.
 
-Ruteo (identico a scripts/partition.py, pero sobre el pool de TEST):
-  - por paciente (cada paciente del test va a un solo test_node)
-  - pacientes patologicos -> home_node de su patologia dominante, con prob. P_HOME
-  - pacientes No Finding -> reparto parejo ponderado por node_ratios
-  - SIN subsample y SIN cap de NF: se particiona el test COMPLETO (union = test global)
-
-Nota para el analisis: clases raras (Hernia 86, Fibrosis 435 en el test
-global) pueden quedar con 0 positivos en el test de algun nodo -> su AUC sale None y el
-macro promedia solo las clases validas (ver src/common/metrics.py). Mencionarlo al leer
-la matriz cruzada.
+Las clases raras (Hernia tiene 86 positivos en el test global) pueden quedar sin
+positivos en algún nodo; ahí su AUC queda en None y el macro promedia las demás.
 """
 import csv, json, random, os
 from collections import defaultdict, Counter

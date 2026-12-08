@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prueba de la HU-003 (OE1): un certificado que NO firmó la autoridad del consorcio
+# Prueba de la HU-003 (OE1): un certificado que no firmó la autoridad del consorcio
 # se rechaza en el sidecar del agregador y el rechazo queda registrado.
 # Usa un certificado autofirmado descartable: no lee ni modifica certs/.
 # Requisito: el sistema levantado (bash scripts/demo.sh up).

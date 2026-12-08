@@ -1,13 +1,9 @@
 """
-ChestXrayDataset: carga imagenes y etiquetas multi-label del NIH ChestX-ray14
-para un nodo federado especifico.
+Dataset de ChestX-ray14 para un nodo (o para el test global).
 
-Devuelve (tensor [1, 224, 224], vector multi-hot float32 de 14 etiquetas).
-No Finding = vector todo-ceros (el caso negativo de las 14 patologias a la vez).
-
-IMPORTANTE: este __getitem__ devuelve el vector de 14 etiquetas del CSV, NUNCA la
-patologia dominante usada en partition.py para rutear pacientes. Son cosas distintas.
-La patologia dominante existio solo durante la particion; no aparece mas.
+Cada elemento es (imagen [1, 224, 224], vector de 14 etiquetas 0/1). No Finding es
+el vector en cero. Las etiquetas son las del CSV; la patología dominante que usa
+partition.py para repartir pacientes no se usa para entrenar.
 """
 import csv
 import json
@@ -19,8 +15,7 @@ from PIL import Image
 from torch.utils.data import Dataset
 from torchvision import transforms
 
-# Orden canonico de las 14 patologias.
-# Debe ser identico al de partition.py y al que se use para calcular AUC.
+# Orden de las 14 patologías; tiene que ser el mismo que en partition.py y en las métricas.
 PATHOLOGIES = [
     "Atelectasis", "Cardiomegaly", "Effusion", "Infiltration", "Mass", "Nodule",
     "Pneumonia", "Pneumothorax", "Consolidation", "Edema", "Emphysema", "Fibrosis",
@@ -51,10 +46,10 @@ class ChestXrayDataset(Dataset):
         manifest_path: ruta a manifest.json (default: data/manifest.json).
         data_dir:      directorio raiz de data/ (default: detectado relativo a este archivo).
         transform:     override del transform de imagen (default: ToTensor + Normalize).
-        cache_images:  si True, pre-carga el shard decodificado (modo "L", uint8) en RAM una
-                       sola vez. Con num_workers=0 evita re-decodificar los PNG en cada ronda
-                       (gran ahorro). ~50 KB/imagen (p. ej. node_1 10k imgs ~0.5 GB). Salida
-                       idéntica a leer desde disco. NO usar en el test si solo se evalúa 1 vez.
+        cache_images:  si True, carga el shard decodificado en RAM una sola vez, así no
+                       se decodifican los PNG en cada ronda. Ocupa unos 50 KB por imagen
+                       (node_1, 10 mil imágenes, ~0,5 GB). Para evaluar una sola vez no
+                       conviene.
         """
         data_dir = Path(data_dir) if data_dir else _DATA_DIR
         manifest_path = Path(manifest_path) if manifest_path else data_dir / "manifest.json"

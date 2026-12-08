@@ -1,20 +1,12 @@
 """
-Nodo Flower (FederatedClient) — entrenamiento local de cada institución.
+Nodo federado: entrena el modelo con los datos de una institución.
 
-Implementa NumPyClient:
-  - get_parameters: pesos iniciales (init ImageNet preentrenado si cfg.PRETRAINED).
-  - fit: recibe los pesos globales y entrena las epocas locales del experimento. Si el
-    experimento tiene privacidad diferencial habilitada, entrena con DP-SGD
-    (PrivacyEngine + BatchMemoryManager); si no, con Adam normal. Ambos casos
-    usan BCEWithLogitsLoss + pos_weight.
-  - evaluate: loss + AUC macro + accuracy sobre el val local (curva por ronda).
+En cada ronda recibe los pesos globales, entrena sobre su shard (con DP-SGD si el
+experimento tiene privacidad diferencial) y devuelve los pesos y, con DP, su ε. Después
+evalúa el modelo global sobre su validación local para la curva del panel.
 
-Desbalance multi-label: se usa pos_weight = n_neg/n_pos por clase (capado) sobre el
-shard local. Sin esto el modelo colapsa a "todo negativo" (recall ~0).
-
-Lock de GPU (filelock sobre volumen compartido Docker):
-  - Adquirir ANTES de mover el modelo a CUDA; liberar DESPUES de vaciar la cache.
-  - Sin el lock, los 3 nodos colapsarian los ~6.6 GB utiles de la RTX 4060.
+Los tres nodos comparten una sola GPU, así que entrenan de a uno con un lock de
+archivo en un volumen compartido.
 
 Uso:
     NODE_ID=node_1 SERVER_HOST=aggregator python -m src.client.client
@@ -60,12 +52,9 @@ _manifest_sizes_cache: Dict[str, int] | None = None
 
 
 def _manifest_train_sizes() -> Dict[str, int]:
-    """Tamanos de TRAIN (post VAL_SPLIT) de TODOS los shards, cacheado. Publico y
-    compartido por los 3 nodos -> cada uno deriva el MISMO sigma sin coordinacion
-    de red (ver dp.compute_sigma_federado). Misma resolucion de ruta que
-    ChestXrayDataset (src/common/dataset.py): data/manifest.json en la raiz del repo.
-    Ajusta por VAL_SPLIT igual que `scripts/compute_sigma.py --val-split` (el cliente
-    entrena DP-SGD solo sobre su porcion de train, no el shard completo)."""
+    """Tamaño de train de cada shard según el manifest, ya descontada la validación.
+    Todos los nodos leen el mismo manifest, así que calculan el mismo sigma (ver
+    dp.compute_sigma_federado)."""
     global _manifest_sizes_cache
     if _manifest_sizes_cache is None:
         data_dir = Path(__file__).resolve().parents[2] / "data"
@@ -77,9 +66,9 @@ def _manifest_train_sizes() -> Dict[str, int]:
 
 
 def _shards_del_experimento(config: Dict) -> Dict[str, int]:
-    """Tamanos de train de los nodos que participan en el experimento (los manda el
-    agregador en config["nodos"]). Sin seleccion explicita: todos los del manifest.
-    El peor caso para sigma se busca solo entre quienes realmente entrenan."""
+    """Tamaños de train de los nodos del experimento (llegan en config["nodos"]); si
+    no hay selección, todos los del manifest. Sigma se calcula solo sobre los nodos
+    que entrenan."""
     sizes = _manifest_train_sizes()
     nodos = [n for n in str(config.get("nodos", "")).split(",") if n]
     if not nodos:
@@ -135,9 +124,9 @@ class FederatedClient(fl.client.NumPyClient):
         return torch.tensor(pw, dtype=torch.float32)
 
     def _usar_batch_size(self, batch_size: int) -> None:
-        """Ajusta el lote de entrenamiento al del experimento (viene del agregador en el
-        config de fit). Rearma el DataLoader solo si cambia. Bajo DP el lote define la
-        tasa de muestreo del accountant y la relacion senal/ruido."""
+        """Usa el lote del experimento (llega en el config de fit) y rearma el
+        DataLoader solo si cambió. Con DP el lote define la tasa de muestreo del
+        accountant."""
         if batch_size == self.batch_size:
             return
         log.info("%s: lote de entrenamiento %d -> %d (config del experimento).",
@@ -154,9 +143,8 @@ class FederatedClient(fl.client.NumPyClient):
 
     @staticmethod
     def _lr_for_round(config: Dict) -> float:
-        """Cosine decay del LR a lo largo de las rondas (pico=LR del experimento, piso=5%).
-        El agregador manda learning_rate y server_round/total_rounds en el config de fit
-        (on_fit_config_fn); sin learning_rate se usa el del entorno (cfg.LR)."""
+        """LR con decaimiento coseno a lo largo de las rondas, del LR del experimento
+        hasta el 5 %. Si el agregador no manda learning_rate, usa cfg.LR."""
         base = float(config.get("learning_rate", cfg.LR))
         if not cfg.LR_SCHEDULE:
             return base
@@ -168,13 +156,13 @@ class FederatedClient(fl.client.NumPyClient):
 
     # ------------------------------------------------------------------
     def get_properties(self, config: Dict) -> Dict:
-        # El agregador identifica a cada conexion por su node_id institucional para
-        # entrenar solo con los nodos elegidos en el experimento.
+        # Con esto el agregador sabe qué nodo es cada conexión y entrena solo con los
+        # elegidos en el experimento.
         return {"node_id": self.node_id}
 
     # ------------------------------------------------------------------
     def get_parameters(self, config: Dict) -> List[np.ndarray]:
-        # Pesos iniciales: ImageNet preentrenado (palanca de AUC + clave para DP).
+        # Pesos iniciales de ImageNet.
         model = build_model(pretrained=cfg.PRETRAINED)
         return params_to_numpy(model)
 
@@ -186,47 +174,39 @@ class FederatedClient(fl.client.NumPyClient):
         apply_params(model, parameters)
         criterion = self._criterion()
 
-        # DP: el agregador decide si esta ronda usa DP para ESTE experimento
-        # (dp_enabled viene de experiments.hiperparametros, no de una env var global).
+        # Si hay DP lo decide el experimento; llega del agregador en cada ronda.
         dp_on = bool(config.get("dp_enabled", False))
         max_grad_norm = float(config.get("max_grad_norm", cfg.MAX_GRAD_NORM))
         delta = float(config.get("delta", cfg.TARGET_DELTA))
         server_round = int(config.get("server_round", 1))
         total_rounds = int(config.get("total_rounds", 1))
-        # Lote del experimento (panel / one-shot). Debe fijarse ANTES de derivar sigma:
-        # el accountant depende de la tasa de muestreo batch/n_train.
+        # El lote va antes que sigma: el accountant depende de batch/n_train.
         self._usar_batch_size(int(config.get("batch_size", cfg.BATCH_SIZE)))
         bs = self.batch_size
-        # Epocas locales del experimento. Bajo DP cada epoca suma pasos al accountant:
-        # sigma y epsilon se calculan con rondas x epocas (si no, se subestimaria epsilon).
+        # Con DP cada época suma pasos, así que sigma y ε se calculan con rondas x épocas.
         epochs = max(1, int(config.get("local_epochs", cfg.LOCAL_EPOCHS)))
 
         sigma = float(config.get("noise_multiplier", 0.0))
         if dp_on and sigma <= 0.0:
-            # Sin sigma fijo explicito (override manual via TFG_DP_SIGMA, p.ej.
-            # para reproducir una corrida con un sigma conocido): derivarlo del
-            # presupuesto de ESTE experimento.
-            # Deterministico -> los 3 nodos calculan el MISMO sigma sin coordinarse
-            # (leen el mismo manifest publico). Misma formula que scripts/compute_sigma.py.
+            # Sin sigma forzado (TFG_DP_SIGMA) se calcula a partir del presupuesto del
+            # experimento. Es determinista, así que todos los nodos llegan al mismo.
             presupuesto = float(config.get("presupuesto_epsilon", cfg.PRESUPUESTO_EPS))
             sigma = compute_sigma_federado(
                 _shards_del_experimento(config), presupuesto, delta, total_rounds * epochs, bs)
 
         lr = self._lr_for_round(config)
         if dp_on and cfg.DP_PARTIAL:
-            # DP transfer learning (Tramer & Boneh 2021): congela el backbone y entrena
-            # solo head+GN affine (d~17k). Imprescindible: DP full-model (11M) colapsa por
-            # el ruido ~sqrt(d). LR de cabeza ALTO (pocos params + ruido lo requieren).
+            # DP transfer learning: solo se entrenan fc y GroupNorm (ver dp.py).
             set_finetune_scope(model)
-            # Escala el cosine al LR de cabeza, proporcional al LR del experimento:
-            # con el LR de referencia (1e-3) el pico queda en DP_HEAD_LR (5e-2, como en la tesis).
+            # LR más alto para la cabeza, proporcional al del experimento: con 1e-3
+            # el pico queda en DP_HEAD_LR (5e-2).
             lr = lr * (cfg.DP_HEAD_LR / cfg.LR)
             optimizer = torch.optim.Adam(
                 [p for p in model.parameters() if p.requires_grad], lr=lr)
         else:
             optimizer = torch.optim.Adam(model.parameters(), lr=lr)
 
-        # AMP se desactiva bajo DP: autocast + per-sample grads de Opacus es fragil.
+        # Sin AMP bajo DP: autocast con los gradientes por muestra de Opacus da problemas.
         use_amp = cfg.AMP and self.device.type == "cuda" and not dp_on
         scaler = amp.GradScaler(self.device.type, enabled=use_amp)
 
@@ -243,7 +223,7 @@ class FederatedClient(fl.client.NumPyClient):
             epsilon_local = None
 
             if dp_on:
-                # DP-SGD: PrivacyEngine (sigma fijo) + BatchMemoryManager (lote fisico chico).
+                # BatchMemoryManager parte el lote lógico en lotes físicos que entran en la VRAM.
                 model, optimizer, dp_loader, _pe = make_private(
                     model, optimizer, self.train_loader, sigma, max_grad_norm)
                 with BatchMemoryManager(data_loader=dp_loader,
@@ -258,7 +238,7 @@ class FederatedClient(fl.client.NumPyClient):
                             optimizer.step()
                             total_loss += loss.item()
                             n_batches  += 1
-                # epsilon ACUMULADA del cliente (cuenta total = server_round * pasos/epoca).
+                # ε acumulado desde la ronda 1, no solo el de esta ronda.
                 n_train = len(self.train_loader.dataset)
                 total_steps = server_round * epochs * steps_por_epoca(n_train, bs)
                 epsilon_local = cumulative_epsilon(
@@ -283,7 +263,7 @@ class FederatedClient(fl.client.NumPyClient):
             updated_params = params_to_numpy(model)  # pesos a CPU antes de soltar
             model.cpu()
             torch.cuda.empty_cache()
-            # Tiempo de entrenamiento y VRAM pico por nodo/ronda (util para diagnostico).
+            # Resumen de la ronda en el log: pérdida, LR, tiempo y VRAM máxima.
             log.info("%s: fit OK | loss=%.4f | lr=%.2e | epochs=%d | batch=%d | t=%.1fs | VRAM_pico=%.2fGB%s",
                      self.node_id, avg_loss, lr, epochs, bs, train_time, peak_vram,
                      f" | eps={epsilon_local:.3f}" if epsilon_local is not None else "")
@@ -291,7 +271,7 @@ class FederatedClient(fl.client.NumPyClient):
         metrics = {"loss": avg_loss, "node_id": self.node_id}
         if epsilon_local is not None:
             metrics["epsilon_local"] = float(epsilon_local)
-            metrics["sigma"] = float(sigma)   # el server persiste el sigma REAL aplicado
+            metrics["sigma"] = float(sigma)   # el agregador guarda el sigma usado
         return updated_params, len(self.train_loader.dataset), metrics
 
     # ------------------------------------------------------------------
@@ -321,7 +301,7 @@ class FederatedClient(fl.client.NumPyClient):
             torch.cuda.empty_cache()
 
         avg_loss = total_loss / max(n_batches, 1)
-        # AUC macro + accuracy sobre el val local -> el agregador los promedia por ronda.
+        # El agregador promedia estos valores para la curva por ronda.
         rep = multilabel_report(np.concatenate(ys), np.concatenate(ps), PATHOLOGIES)
         auc = rep["auc_macro"] if rep["auc_macro"] is not None else 0.0
         acc = rep["accuracy"]
@@ -332,19 +312,17 @@ class FederatedClient(fl.client.NumPyClient):
 
 
 def main(node_id: str, server_host: str, server_port: int, daemon: bool = False) -> None:
-    set_seeds(cfg.SEED)  # fijar reproducibilidad ANTES de construir modelo/loaders
+    set_seeds(cfg.SEED)  # antes de construir el modelo y los loaders
     log.info("%s: semillas fijadas (seed=%d) | pretrained=%s | local_epochs=%d | lr=%s",
              node_id, cfg.SEED, cfg.PRETRAINED, cfg.LOCAL_EPOCHS, cfg.LR)
-    # El cliente Flower conecta en CLARO a su sidecar nginx local (node_X_proxy).
-    # Ese sidecar inicia mTLS presentando el certificado X.509 del nodo al gateway
-    # del agregador, que lo valida contra la CA. La seguridad de transporte vive
-    # en los proxies, no en Flower. Ver docker/nginx/node_proxy.conf.
-    client = FederatedClient(node_id)  # carga el shard una sola vez (no se reconstruye en reintentos)
+    # Flower se conecta sin TLS a su sidecar nginx (node_X_proxy), que hace el mTLS
+    # con el certificado del nodo contra el agregador. Ver docker/nginx/node_proxy.conf.
+    client = FederatedClient(node_id)  # el shard se carga una vez, no en cada reintento
     log.info("%s: conectando a %s:%d (gRPC interno -> sidecar mTLS)%s.",
              node_id, server_host, server_port, " | modo daemon" if daemon else "")
-    # Retry/backoff: en modo DAEMON el agregador levanta Flower on-demand (cuando el panel
-    # marca solicitar_inicio); hasta entonces nginx devuelve 502. Sin reintento los nodos
-    # moririan al arrancar. Espera al server con backoff hasta TFG_CONNECT_MAX_WAIT.
+    # En modo daemon el agregador levanta Flower recién cuando el panel inicia una
+    # corrida; hasta entonces la conexión falla. Reintento con espera creciente hasta
+    # TFG_CONNECT_MAX_WAIT segundos.
     delay, total = 2.0, 0.0
     max_wait = float(os.environ.get("TFG_CONNECT_MAX_WAIT", "1200"))
     while True:
@@ -355,12 +333,10 @@ def main(node_id: str, server_host: str, server_port: int, daemon: bool = False)
                 insecure=True,
             )
             if not daemon:
-                return  # modo one-shot: corre una sola federacion y el proceso termina
-            # Modo daemon: el agregador puede atender OTRO experimento mas adelante
-            # (mismo patron reactivo del lado servidor), asi que el cliente vuelve a
-            # esperar la proxima corrida en vez de terminar el proceso.
+                return  # modo one-shot: una sola federación y termina
+            # En modo daemon vuelve a esperar la próxima corrida.
             log.info("%s: federación finalizada. Esperando la próxima corrida (daemon).", node_id)
-            delay, total = 2.0, 0.0   # backoff fresco para la proxima espera
+            delay, total = 2.0, 0.0   # la espera vuelve a empezar de cero
         except Exception as exc:
             if total >= max_wait:
                 log.error("%s: no se pudo conectar tras %.0fs: %s", node_id, total, exc)

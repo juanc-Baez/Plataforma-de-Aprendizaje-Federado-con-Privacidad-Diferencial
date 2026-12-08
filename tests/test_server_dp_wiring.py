@@ -1,13 +1,10 @@
 """
-Tests del wiring DP en el agregador (server.py). Verifican que `build_strategy`
-lee dp_enabled/presupuesto_epsilon/delta/max_grad_norm del EXPERIMENTO (columna
-presupuesto_epsilon + hiperparametros JSON), no de variables de entorno globales
-(config.DP_ENABLED/DP_SIGMA/PRESUPUESTO_EPS) — bug corregido: antes, el checkbox
-"Habilitar privacidad diferencial" del panel se persistía en la base pero nunca
-llegaba al runtime del entrenamiento.
+Pruebas del agregador: que build_strategy tome la configuración de DP, lote, LR y
+nodos del experimento guardado y no de las variables de entorno, y que el corte por
+presupuesto y la selección de nodos funcionen.
 
-No requieren GPU ni Flower corriendo: FedAvg se instancia pero nunca arranca un
-servidor real; solo se inspecciona la config que produciría para cada ronda.
+No necesitan GPU ni levantan Flower: solo miran la configuración que mandaría el
+agregador en cada ronda.
 """
 import numpy as np
 from flwr.common import ndarrays_to_parameters
@@ -23,9 +20,8 @@ def _repo_and_registry():
 
 
 def test_build_strategy_activa_dp_segun_el_experimento():
-    """Un experimento creado con dp_enabled=True + presupuesto_epsilon=8.0 (como lo
-    hace vista_configurar en el panel) debe producir un fit_config con DP activo,
-    sin depender de TFG_DP/TFG_DP_SIGMA en el entorno."""
+    """Un experimento con DP y presupuesto 8, como lo crea el panel, tiene que mandar
+    DP en el fit_config sin depender de TFG_DP ni de TFG_DP_SIGMA."""
     repo, registry = _repo_and_registry()
     run_id = repo.guardar_experimento(
         nombre="exp-dp",
@@ -41,14 +37,14 @@ def test_build_strategy_activa_dp_segun_el_experimento():
     assert cfg["presupuesto_epsilon"] == 8.0
     assert cfg["max_grad_norm"] == 1.0
     assert cfg["delta"] == 1e-5
-    assert cfg["noise_multiplier"] == 0.0   # sin override -> el cliente lo deriva solo
+    assert cfg["noise_multiplier"] == 0.0   # sin sigma forzado, lo calcula el nodo
     assert isinstance(strategy, Aggregator)
     assert strategy.presupuesto_epsilon == 8.0
 
 
 def test_build_strategy_sin_dp_no_manda_config_dp():
-    """Un experimento con dp_enabled=False (checkbox desmarcado en el panel) NO debe
-    incluir campos de DP en el fit_config, sin importar presupuesto_epsilon."""
+    """Sin DP (casilla destildada en el panel) el fit_config no lleva campos de DP,
+    tenga el presupuesto que tenga."""
     repo, registry = _repo_and_registry()
     run_id = repo.guardar_experimento(
         nombre="exp-sin-dp",
@@ -66,9 +62,8 @@ def test_build_strategy_sin_dp_no_manda_config_dp():
 
 
 def test_build_strategy_manda_lote_y_lr_del_experimento():
-    """Regresión: el lote y el LR elegidos en el panel (experiments.hiperparametros)
-    deben viajar a los nodos en el fit_config. Antes los nodos usaban siempre
-    TFG_BATCH_SIZE del entorno (64) e ignoraban el panel, con DP mucho más ruidoso."""
+    """El lote, el LR y las épocas elegidos en el panel llegan a los nodos en el
+    fit_config."""
     repo, registry = _repo_and_registry()
     run_id = repo.guardar_experimento(
         nombre="exp-lote",
@@ -94,9 +89,8 @@ def test_lr_del_cliente_parte_del_lr_del_experimento():
 
 
 def test_build_strategy_respeta_override_manual_de_sigma():
-    """Si hiperparametros trae un noise_multiplier > 0 (override manual, p.ej. para
-    reproducir un sigma conocido de la Acta con TFG_DP_SIGMA), se reenvía tal cual
-    en vez de señalizar auto-cómputo (0.0)."""
+    """Un noise_multiplier > 0 en el experimento (sigma forzado con TFG_DP_SIGMA) se
+    manda tal cual, en vez de 0, que significa calcularlo en el nodo."""
     repo, registry = _repo_and_registry()
     run_id = repo.guardar_experimento(
         nombre="exp-sigma-fijo",
@@ -111,9 +105,8 @@ def test_build_strategy_respeta_override_manual_de_sigma():
 
 
 def test_aggregator_corta_por_presupuesto_del_experimento_no_global():
-    """El corte por presupuesto usa self.presupuesto_epsilon (del experimento), NO
-    config.PRESUPUESTO_EPS (env var). Simula la llegada de epsilon_local reportado
-    por un cliente y verifica que el corte dispare al presupuesto CORRECTO."""
+    """El corte usa el presupuesto del experimento y no config.PRESUPUESTO_EPS. Simula
+    el ε que informa un nodo y verifica que corte con el presupuesto correcto."""
     repo, registry = _repo_and_registry()
     run_id = repo.guardar_experimento(
         nombre="exp-budget-bajo",

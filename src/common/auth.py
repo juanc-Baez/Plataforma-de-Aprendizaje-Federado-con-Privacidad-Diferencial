@@ -1,11 +1,7 @@
 """
-Autenticación del panel de operación. Torch-free (solo bcrypt + db + re).
-
-- Hash de contraseñas con bcrypt.
-- Política de complejidad (≥8, mayúscula, minúscula, número, especial).
-- Bloqueo de cuenta a los 5 intentos fallidos (db.MAX_FAILED_ATTEMPTS).
-- Roles: 'operador' (acciones) y 'auditor' (solo lectura).
-- Operador por defecto sembrado al primer arranque; el primer login fuerza el cambio.
+Usuarios del panel: contraseñas con bcrypt, reglas de complejidad y bloqueo a los
+5 intentos fallidos. Hay dos roles, operador y auditor (solo lectura). Si no hay
+usuarios se crea el operador inicial, que tiene que cambiar la contraseña al entrar.
 """
 import re
 from dataclasses import dataclass
@@ -16,7 +12,7 @@ import bcrypt
 from src.common import db
 
 DEFAULT_OPERADOR = "operador"
-DEFAULT_PASSWORD = "Operador123!"   # cumple complejidad; must_change=1 obliga a cambiarla
+DEFAULT_PASSWORD = "Operador123!"   # se pide cambiarla en el primer ingreso
 
 
 def hash_password(pw: str) -> str:
@@ -54,7 +50,8 @@ class AuthResult:
 
 
 def autenticar(username: str, pw: str) -> AuthResult:
-    """Verifica credenciales con lockout. NO revela si el usuario existe (mismo mensaje)."""
+    """Verifica las credenciales y cuenta los intentos fallidos. Si el usuario no
+    existe da el mismo mensaje que con contraseña incorrecta."""
     u = db.get_usuario(username)
     if u is None:
         return AuthResult(False, error="Usuario o contraseña incorrectos.")
@@ -71,7 +68,7 @@ def autenticar(username: str, pw: str) -> AuthResult:
 
 
 def cambiar_password(username: str, nueva: str) -> Tuple[bool, str]:
-    """Valida complejidad y actualiza (limpia must_change). Para el cambio forzado."""
+    """Valida la complejidad y guarda la contraseña nueva."""
     ok, msg = validar_complejidad(nueva)
     if not ok:
         return False, msg
@@ -80,8 +77,8 @@ def cambiar_password(username: str, nueva: str) -> Tuple[bool, str]:
 
 
 def seed_operador_inicial() -> str | None:
-    """Si la tabla users está vacía, crea el operador por defecto (must_change=1).
-    Devuelve el username creado o None. Idempotente."""
+    """Crea el operador inicial si no hay ningún usuario. Devuelve su nombre, o None
+    si ya había usuarios."""
     if db.contar_usuarios() == 0:
         db.crear_usuario(DEFAULT_OPERADOR, hash_password(DEFAULT_PASSWORD),
                          "operador", must_change=True)

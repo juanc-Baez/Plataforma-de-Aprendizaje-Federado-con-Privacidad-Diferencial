@@ -1,37 +1,15 @@
 """
-Persistencia SQLite — store de entidades del entrenamiento federado.
+Base SQLite del sistema: experimentos, rondas, métricas por nodo, evaluaciones,
+padrón de nodos, usuarios del panel y verificaciones de nodos.
 
-NO es un "log de metricas": modela el entrenamiento como una ENTIDAD con ciclo
-de vida propio (configurado -> en_curso -> completado/detenido/fallido), no
-como una tabla de eventos sueltos.
-
-Modelo de datos:
     experiments ──< rounds ──< node_round_metrics >── nodes
     experiments ──| model_evaluations (0..1)
-    nodes  = registro GLOBAL del consorcio, NO atado a un experimento puntual.
-             La participacion de cada nodo por experimento vive en node_round_metrics.
 
-Identidad: `run_id` (TEXT) es la clave de negocio del experimento. Las PKs de
-rounds y node_round_metrics son COMPUESTAS sobre run_id (no surrogadas), asi
-una fila de metricas siempre queda ligada explicitamente a su experimento y ronda.
+El padrón (nodes) es del consorcio, no de un experimento. Las tablas de rondas
+usan claves compuestas sobre run_id. La base está en modo WAL para que el panel
+pueda leer mientras el agregador escribe.
 
-Estados del experimento:
-    configurado          -> creado, sin correr
-    en_curso             -> en ejecucion
-    completado           -> finalizado por agotar las rondas
-    detenido_privacidad  -> detenido porque se agotó el presupuesto de privacidad ε
-    detenido_operador    -> detenido manualmente desde el panel
-    fallido              -> aborto por error
-
-Decision de metrica: problema multi-label desbalanceado donde accuracy engaña
-(un modelo que predice "todo negativo" saca accuracy alta). Por ronda la
-metrica PRINCIPAL es `auc_global`; `accuracy_global` queda como secundaria.
-
-Concurrencia: el agregador ESCRIBE y el panel Streamlit LEE en paralelo. WAL
-permite lecturas sin bloquear la escritura.
-
-Ruta de la base: env TFG_DB_PATH (default ./outputs/tfg.db). En Docker apunta a
-un VOLUMEN escribible compartido entre agregador y panel. .db esta en .gitignore.
+La ruta sale de TFG_DB_PATH (por defecto outputs/tfg.db).
 """
 import json
 import os
@@ -77,13 +55,8 @@ def _gen_run_id() -> str:
 # ----------------------------------------------------------------------
 @contextmanager
 def get_conn(readonly: bool = False) -> Iterator[sqlite3.Connection]:
-    """
-    Conexion configurada. `readonly=True` para el panel (modo solo-lectura;
-    nunca puede corromper lo que el agregador escribe).
-
-    PRAGMA foreign_keys=ON   -> integridad referencial (no es default en SQLite).
-    PRAGMA journal_mode=WAL  -> lectores y escritor concurrentes sin bloqueo.
-    """
+    """Conexión a la base. Con readonly=True se abre en solo lectura. Las de
+    escritura activan WAL y las claves foráneas, que en SQLite vienen apagadas."""
     path = _db_path()
     if readonly:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5.0)
@@ -201,16 +174,13 @@ CREATE TABLE IF NOT EXISTS node_checks (
 );
 """
 
-# Migraciones aditivas para bases YA creadas (CREATE TABLE IF NOT EXISTS no altera una
-# tabla existente). Cada ALTER es idempotente: si la columna ya existe, SQLite lanza
+# Cambios de esquema para bases creadas antes. Si la columna ya existe, SQLite tira
 # OperationalError y se ignora.
 _MIGRACIONES = [
     "ALTER TABLE experiments ADD COLUMN solicitar_inicio INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE experiments ADD COLUMN solicitar_detencion INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE experiments ADD COLUMN solicitar_evaluacion INTEGER NOT NULL DEFAULT 0",
-    # Estandariza el nombre de la columna a ingles (epsilon_accumulated). En bases
-    # nuevas la columna ya existe con el nombre nuevo -> el RENAME falla y se
-    # ignora; en bases viejas renombra sin perder datos.
+    # Nombre viejo de la columna; en bases nuevas el RENAME falla y se ignora.
     "ALTER TABLE rounds RENAME COLUMN epsilon_acumulado TO epsilon_accumulated",
 ]
 
@@ -237,12 +207,9 @@ def create_experiment(
     delta: float = 1e-5,
     run_id: Optional[str] = None,
 ) -> str:
-    """
-    Persiste una configuracion en estado 'configurado'. El CHECK de la tabla
-    rechaza ε>10 a nivel de base. `hiperparametros` se guarda como JSON
-    (num_rounds, learning_rate, batch_size, ...). Devuelve el run_id.
-    Si presupuesto_epsilon es None, el entrenamiento corre sin DP.
-    """
+    """Guarda un experimento en estado 'configurado' y devuelve su run_id. Los
+    hiperparámetros van como JSON. Un ε mayor a 10 se rechaza acá y también en el
+    CHECK de la tabla."""
     if presupuesto_epsilon is not None and presupuesto_epsilon > EPSILON_MAX:
         raise ValueError(
             f"presupuesto_epsilon={presupuesto_epsilon} excede ε≤{EPSILON_MAX}."
@@ -323,8 +290,7 @@ def list_experiments() -> List[Dict]:
         out: List[Dict] = []
         for r in rows:
             d = dict(r)
-            # Deserializa hiperparametros igual que get_experiment: el contrato es
-            # SIEMPRE dict, para que el panel lo reciba parseado y no como string JSON.
+            # Igual que get_experiment: el panel espera un dict, no el JSON.
             d["hiperparametros"] = json.loads(d["hiperparametros"] or "{}")
             out.append(d)
         return out
@@ -345,10 +311,10 @@ def get_latest_configured() -> Optional[Dict]:
 
 
 # ----------------------------------------------------------------------
-# CONTROL REACTIVO — flags que el panel escribe y el agregador daemon pollea
+# Pedidos del panel: el panel marca un flag y el servicio que corresponde lo consulta
 # ----------------------------------------------------------------------
 def solicitar_inicio(run_id: str) -> None:
-    """El panel pide arrancar la corrida: marca el flag. NO ejecuta nada."""
+    """El panel pide arrancar la corrida."""
     with get_conn() as conn:
         conn.execute("UPDATE experiments SET solicitar_inicio = 1 WHERE run_id = ?", (run_id,))
         conn.commit()
@@ -362,8 +328,8 @@ def solicitar_detencion(run_id: str) -> None:
 
 
 def consumir_inicio(run_id: str) -> bool:
-    """El agregador consume el flag de inicio de forma ATOMICA (evita doble disparo).
-    Devuelve True si este llamado fue el que tomo la orden (rowcount==1)."""
+    """Baja el flag de inicio en un solo UPDATE. Devuelve True si este llamado
+    tomó la orden, así no se arranca dos veces."""
     with get_conn() as conn:
         cur = conn.execute(
             "UPDATE experiments SET solicitar_inicio = 0 "
@@ -373,7 +339,7 @@ def consumir_inicio(run_id: str) -> bool:
 
 
 def debe_detener(run_id: str) -> bool:
-    """¿El operador pidio detener? Lo consulta el agregador entre rondas (configure_fit)."""
+    """True si el operador pidió detener. El agregador lo consulta en cada ronda."""
     with get_conn(readonly=True) as conn:
         row = conn.execute(
             "SELECT solicitar_detencion FROM experiments WHERE run_id = ?", (run_id,)).fetchone()
@@ -381,7 +347,7 @@ def debe_detener(run_id: str) -> bool:
 
 
 def get_pending_start() -> Optional[Dict]:
-    """El experimento 'configurado' mas reciente con solicitar_inicio=1 (lo pollea el daemon)."""
+    """El experimento configurado más reciente con pedido de inicio."""
     with get_conn(readonly=True) as conn:
         row = conn.execute(
             "SELECT * FROM experiments WHERE estado = ? AND solicitar_inicio = 1 "
@@ -398,8 +364,7 @@ _ESTADOS_EVALUABLES = (ESTADO_COMPLETADO, ESTADO_DETENIDO_PRIVACIDAD, ESTADO_DET
 
 
 def solicitar_evaluacion(run_id: str) -> None:
-    """El panel pide evaluar un experimento terminal: marca el flag.
-    NO ejecuta nada; el servicio evaluador en modo daemon lo pollea."""
+    """El panel pide evaluar un experimento terminado; lo atiende el evaluador."""
     with get_conn() as conn:
         conn.execute(
             "UPDATE experiments SET solicitar_evaluacion = 1 WHERE run_id = ?", (run_id,))
@@ -407,8 +372,7 @@ def solicitar_evaluacion(run_id: str) -> None:
 
 
 def consumir_evaluacion(run_id: str) -> bool:
-    """El evaluador consume el flag de forma ATOMICA (evita doble disparo).
-    Devuelve True si este llamado fue el que tomo la orden (rowcount==1)."""
+    """Igual que consumir_inicio, para el pedido de evaluación."""
     with get_conn() as conn:
         cur = conn.execute(
             "UPDATE experiments SET solicitar_evaluacion = 0 "
@@ -418,8 +382,7 @@ def consumir_evaluacion(run_id: str) -> bool:
 
 
 def get_pending_evaluation() -> Optional[Dict]:
-    """El experimento terminal mas reciente con solicitar_evaluacion=1 (lo pollea
-    el evaluador en modo daemon)."""
+    """El experimento terminado más reciente con pedido de evaluación."""
     placeholders = ",".join("?" * len(_ESTADOS_EVALUABLES))
     with get_conn(readonly=True) as conn:
         row = conn.execute(
@@ -434,11 +397,11 @@ def get_pending_evaluation() -> Optional[Dict]:
 
 
 # ----------------------------------------------------------------------
-# NODE_CHECKS — verificacion/recuperacion de nodos (panel -> supervisor daemon)
+# NODE_CHECKS — verificación de nodos (panel -> supervisor)
 # ----------------------------------------------------------------------
 def solicitar_verificacion_nodos() -> int:
-    """El panel pide verificar los nodos. NO toca Docker; el supervisor lo pollea.
-    Si ya hay una solicitud sin resolver, la reutiliza (evita encolar duplicados)."""
+    """El panel pide verificar los nodos; lo atiende el supervisor. Si ya hay un
+    pedido sin resolver, devuelve ese en vez de crear otro."""
     with get_conn() as conn:
         row = conn.execute(
             "SELECT id FROM node_checks WHERE estado IN ('pendiente', 'en_proceso') "
@@ -453,8 +416,8 @@ def solicitar_verificacion_nodos() -> int:
 
 
 def tomar_verificacion_pendiente() -> Optional[int]:
-    """El supervisor toma la solicitud pendiente mas antigua de forma ATOMICA
-    (pendiente -> en_proceso). Devuelve su id, o None si no hay ninguna."""
+    """El supervisor toma el pedido pendiente más antiguo y lo pasa a en_proceso.
+    Devuelve su id, o None si no hay ninguno."""
     with get_conn() as conn:
         row = conn.execute(
             "SELECT id FROM node_checks WHERE estado = 'pendiente' "
@@ -602,13 +565,11 @@ def record_round(
     epsilon_accumulated: Optional[float],
     node_metrics: List[Dict],
 ) -> None:
-    """
-    Persiste UNA ronda completa de forma ATOMICA: la metrica global y los N
-    registros por nodo entran en la MISMA transaccion. Si algo falla, rollback
-    total -> sin registros parciales, y se relanza el error.
+    """Guarda la ronda y sus filas por nodo en una sola transacción; si algo falla
+    hace rollback y relanza el error.
 
-    node_metrics: lista de dicts con node_id, loss_local, accuracy_local,
-                  epsilon_local, num_samples, participated (0/1, default 1).
+    node_metrics: dicts con node_id, loss_local, accuracy_local, epsilon_local,
+                  num_samples y participated (0/1, por defecto 1).
     """
     with get_conn() as conn:
         try:
@@ -640,11 +601,7 @@ def record_round(
 def update_round_eval(run_id: str, numero_ronda: int,
                       auc_global: Optional[float],
                       accuracy_global: Optional[float]) -> None:
-    """
-    Rellena las métricas de evaluación por ronda (auc_global, accuracy_global) tras
-    la evaluación distribuida en los nodos. La ronda ya existe (creada al agregar
-    los pesos de esa ronda).
-    """
+    """Completa AUC y accuracy de una ronda ya guardada, con la validación de los nodos."""
     with get_conn() as conn:
         conn.execute(
             "UPDATE rounds SET auc_global = ?, accuracy_global = ? "
@@ -677,10 +634,7 @@ def get_rounds(run_id: str) -> List[Dict]:
 
 
 def get_node_metrics(run_id: str) -> List[Dict]:
-    """
-    Detalle por nodo a lo largo de las rondas. `participated=0` queda explicito
-    para no interpolar nodos ausentes con datos ficticios.
-    """
+    """Métricas de cada nodo en cada ronda, incluidas las rondas en que no participó."""
     with get_conn(readonly=True) as conn:
         rows = conn.execute(
             """SELECT * FROM node_round_metrics
@@ -736,15 +690,10 @@ def get_evaluation(run_id: str) -> Optional[Dict]:
 # Fachada OO
 # ----------------------------------------------------------------------
 class MetricsRepository:
-    """
-    Fachada orientada a objetos de la persistencia. Delega en las funciones del
-    modulo (ya testeadas). No retiene conexion viva a proposito: cada operacion
-    abre/cierra la suya, patron robusto para WAL + acceso concurrente del panel.
-
-    `guardar_ronda` SUBSUME las metricas locales en UNA transaccion atomica; por
-    eso no hay un `guardar_metricas_locales` separado (separarlo romperia la
-    atomicidad: podria quedar la ronda global sin sus filas por nodo).
-    """
+    """Interfaz que usan el agregador, el evaluador, el supervisor y el panel.
+    Delega en las funciones del módulo; cada operación abre y cierra su propia
+    conexión. Las métricas por nodo se guardan junto con la ronda (guardar_ronda)
+    para que no quede una sin la otra."""
 
     def __init__(self) -> None:
         init_db()
@@ -816,7 +765,7 @@ class MetricsRepository:
     def obtener_evaluacion(self, run_id: str) -> Optional[Dict]:
         return get_evaluation(run_id)
 
-    # --- configuracion / control reactivo (patron panel <-> agregador daemon) ---
+    # --- pedidos del panel al agregador ---
     def obtener_ultimo_configurado(self) -> Optional[Dict]:
         return get_latest_configured()
 
@@ -835,7 +784,7 @@ class MetricsRepository:
     def debe_detener(self, run_id: str) -> bool:
         return debe_detener(run_id)
 
-    # --- control reactivo de la evaluacion (panel -> evaluador daemon) ---
+    # --- pedidos del panel al evaluador ---
     def obtener_evaluacion_pendiente(self) -> Optional[Dict]:
         return get_pending_evaluation()
 
@@ -845,7 +794,7 @@ class MetricsRepository:
     def consumir_evaluacion(self, run_id: str) -> bool:
         return consumir_evaluacion(run_id)
 
-    # --- verificacion de nodos (panel -> supervisor daemon) ---
+    # --- pedidos del panel al supervisor ---
     def solicitar_verificacion_nodos(self) -> int:
         return solicitar_verificacion_nodos()
 
@@ -858,11 +807,11 @@ class MetricsRepository:
     def obtener_verificacion(self, check_id: int) -> Optional[Dict]:
         return get_node_check(check_id)
 
-    # --- exportacion del historial como artefacto SQLite autocontenido ---
+    # --- exportación ---
     def exportar_historial(self, run_id: str, dest: Optional[Path] = None) -> Path:
-        """Exporta UN experimento a un .db autocontenido (configuracion + todas las
-        rondas + metricas globales y por nodo + evaluacion + nodos referenciados).
-        Legible con cualquier herramienta SQLite, sin dependencia del sistema."""
+        """Exporta un experimento a un .db aparte, con su configuración, rondas,
+        métricas por nodo, evaluación y los nodos que participaron. Se puede abrir
+        con cualquier herramienta de SQLite."""
         if get_experiment(run_id) is None:
             raise ValueError(f"run_id inexistente: {run_id}")
         dest = Path(dest) if dest is not None else _db_path().parent / f"export_{run_id}.db"
@@ -873,7 +822,7 @@ class MetricsRepository:
         try:
             out.executescript(_SCHEMA)
             out.execute("ATTACH DATABASE ? AS src", (str(_db_path()),))
-            # Orden respetando FKs: experiments -> nodes -> rounds -> node_round_metrics.
+            # En este orden por las claves foráneas.
             out.execute("INSERT INTO experiments SELECT * FROM src.experiments WHERE run_id = ?", (run_id,))
             out.execute(
                 "INSERT INTO nodes SELECT * FROM src.nodes WHERE node_id IN "

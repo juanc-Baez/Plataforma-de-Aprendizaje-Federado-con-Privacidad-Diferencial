@@ -1,14 +1,8 @@
 """
-Fijado de semillas para reproducibilidad.
-
-Sin esto, dos corridas del mismo codigo difieren por ruido de inicializacion y la
-diferencia DP vs no-DP deja de ser atribuible a la privacidad. Llamar set_seeds()
-al ARRANQUE de todo proceso que entrene o evalue (cliente y evaluador), ANTES de
-construir el modelo o los DataLoaders.
-
-NOTA: este modulo importa torch -> usarlo solo en procesos que ya tienen torch
-(imagen del cliente/evaluador). El agregador (FedAvg) no entrena y NO debe
-importarlo (su imagen no trae torch).
+Semillas fijas, para que la diferencia entre una corrida con DP y una sin DP no
+dependa de la inicialización. Llamar a set_seeds() al arrancar el nodo o el
+evaluador, antes de crear el modelo y los DataLoaders. Importa torch, así que el
+agregador no lo usa.
 """
 import os
 import random

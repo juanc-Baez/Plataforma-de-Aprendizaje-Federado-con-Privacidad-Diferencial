@@ -1,10 +1,7 @@
 """
-Tests del accounting de privacidad diferencial (dp.py). Verifican el invariante
-del que dependen los resultados del Anexo B: el ε analítico que el cliente reporta
-(`cumulative_epsilon`) coincide con el del accountant de Opacus, y `compute_sigma`
-es su inversa (dado un presupuesto, el σ que devuelve alcanza ese ε).
-
-No requieren GPU: PRVAccountant / get_noise_multiplier son cálculo en CPU.
+Pruebas del cálculo de privacidad (dp.py): el ε que informa el nodo coincide con el
+del accountant de Opacus, y el σ de compute_sigma alcanza el presupuesto pedido. De
+esto dependen los resultados del Anexo B. Corren en CPU.
 """
 import pytest
 
@@ -86,8 +83,8 @@ def test_compute_sigma_federado_mas_rondas_exige_mas_ruido():
 
 
 def test_compute_sigma_federado_determinista():
-    """Todos los nodos leen el MISMO manifest -> deben derivar el MISMO sigma sin
-    coordinacion de red (invariante clave del diseño de accounting federado)."""
+    """Con el mismo manifest, todos los nodos tienen que llegar al mismo sigma sin
+    comunicarse."""
     shard_sizes = {"node_1": 9171, "node_2": 3000, "node_3": 6004}
     s1 = compute_sigma_federado(shard_sizes, 8.0, 1e-5, 30, 64)
     s2 = compute_sigma_federado(dict(shard_sizes), 8.0, 1e-5, 30, 64)

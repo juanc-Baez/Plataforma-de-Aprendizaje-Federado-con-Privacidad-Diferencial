@@ -1,8 +1,6 @@
 """
-Tests de la capa de persistencia (MetricsRepository = API pública, según el
-diagrama de clases). Cubren el round-trip de escritura/lectura y, en particular,
-la regresión del bug donde `listar_experimentos` NO deserializaba el JSON de
-`hiperparametros` (a diferencia de `obtener_experimento`), lo que rompía el panel.
+Pruebas de la base a través de MetricsRepository: guardar y leer experimentos,
+rondas y evaluaciones, los pedidos del panel y la exportación del historial.
 """
 from src.common.db import MetricsRepository
 
@@ -25,9 +23,8 @@ def test_guardar_y_obtener_experimento_devuelve_hiperparametros_dict():
 
 
 def test_listar_experimentos_deserializa_hiperparametros():
-    """Regresión: listar_experimentos DEBE devolver hiperparametros como dict,
-    igual que obtener_experimento. Antes devolvía un str y rompía el panel
-    (AttributeError: 'str' object has no attribute 'get')."""
+    """listar_experimentos tiene que devolver hiperparametros como dict, igual que
+    obtener_experimento; el panel lo usa así."""
     repo = _repo()
     repo.guardar_experimento(
         nombre="exp-a", hiperparametros={"num_rounds": 5}, presupuesto_epsilon=8.0)
@@ -181,7 +178,7 @@ def test_verificacion_nodos_ciclo_solicitar_tomar_completar():
     repo = _repo()
     check_id = repo.solicitar_verificacion_nodos()
     assert repo.obtener_verificacion(check_id)["estado"] == "pendiente"
-    # Un segundo click mientras está sin resolver NO encola otra solicitud.
+    # Un segundo click mientras está sin resolver no crea otro pedido.
     assert repo.solicitar_verificacion_nodos() == check_id
 
     assert repo.tomar_verificacion_pendiente() == check_id

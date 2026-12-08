@@ -1,19 +1,14 @@
 """
-Supervisor de nodos — verifica y recupera los contenedores de los nodos a pedido del panel.
+Supervisor de nodos: atiende el botón "Verificar nodos" del panel.
 
-Mismo patron reactivo que el agregador y el evaluador: el panel NUNCA invoca Docker.
-El operador pulsa "Verificar nodos" -> el panel inserta una solicitud en node_checks ->
-este daemon la toma, revisa el estado de cada nodo (y de su proxy mTLS) y arranca de
-nuevo los que esten detenidos. El resultado queda en la DB para que el panel lo muestre.
+Toma el pedido de node_checks, revisa los contenedores de cada nodo y de su
+sidecar, arranca los que estén detenidos y deja el resultado en la base. Hace
+falta porque con poca RAM el sistema puede matar un nodo y la federación se queda
+esperándolo; al volver a arrancar, el nodo se reconecta solo.
 
-Motivo: en equipos con poca RAM (p.ej. WSL2 con ~8 GB) el kernel puede matar un nodo
-por falta de memoria; el agregador queda esperando al 3er cliente y la federacion no
-avanza. Un nodo reiniciado en modo daemon (TFG_CLIENT_DAEMON=1) se reconecta solo.
-
-Acceso a Docker: API HTTP del Engine sobre el socket unix (solo biblioteca estandar).
-El socket da control total del Docker del host, por eso el alcance esta acotado en
-codigo: solo se listan/arrancan contenedores de ESTE proyecto compose cuyo servicio
-sea un nodo o su proxy (node_N / node_N_proxy). Nunca se detiene ni borra nada.
+Habla con Docker por el socket unix. Como el socket da control total, solo toca
+contenedores de este proyecto cuyo servicio sea node_N o node_N_proxy, y solo
+los arranca: nunca detiene ni borra.
 """
 import http.client
 import json
@@ -61,7 +56,7 @@ def _docker(method: str, path: str):
 
 
 def _proyecto_compose() -> Optional[str]:
-    """Nombre del proyecto compose: env explicita o la etiqueta del propio contenedor."""
+    """Proyecto compose: TFG_COMPOSE_PROJECT o la etiqueta del propio contenedor."""
     if os.environ.get("TFG_COMPOSE_PROJECT"):
         return os.environ["TFG_COMPOSE_PROJECT"]
     status, data = _docker("GET", f"/containers/{socket.gethostname()}/json")
@@ -119,7 +114,7 @@ def main(poll: float = 2.0) -> None:
         log.info("Verificacion #%d solicitada desde el panel.", check_id)
         try:
             repo.completar_verificacion(check_id, verificar_y_recuperar(proyecto))
-        except Exception as e:  # noqa: BLE001 — el resultado fallido se informa al panel
+        except Exception as e:  # noqa: BLE001 — el error se muestra en el panel
             log.exception("Verificacion #%d fallo", check_id)
             repo.completar_verificacion(check_id, {"error": str(e)}, ok=False)
 

@@ -1,9 +1,6 @@
 """
-Utilidades torch compartidas entre el cliente y el evaluador (evita duplicar
-get_device / conversión de parámetros en dos módulos).
-
-Importa torch -> SOLO usar en imágenes con torch (cliente, evaluador, scripts).
-NUNCA en el agregador (imagen sin torch).
+Funciones de torch que comparten el nodo y el evaluador. El agregador no las usa
+porque su imagen no tiene torch.
 """
 import logging
 from typing import List

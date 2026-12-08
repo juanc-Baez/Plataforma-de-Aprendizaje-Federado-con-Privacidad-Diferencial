@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Calcula el noise_multiplier (sigma) FIJO para el federado-DP, tal que el cliente
-PEOR CASO alcance el presupuesto epsilon en el numero de rondas previsto.
+Calcula sigma para una corrida con DP: el valor con el que el nodo que más gasta
+llega al presupuesto ε en la última ronda. Es el mismo cálculo que hacen los nodos.
 
-Lee los tamanos de shard del manifest. Imprime sigma (para TFG_DP_SIGMA) y la
-trayectoria de epsilon por ronda de cada cliente (max = epsilon del sistema).
+Lee los tamaños de los shards del manifest e imprime sigma (sirve para TFG_DP_SIGMA)
+y cómo crece ε por ronda en cada nodo.
 """
 import sys, json, argparse
 from pathlib import Path
@@ -21,20 +21,19 @@ ap.add_argument("--val-split", type=float, default=0.0,
 args = ap.parse_args()
 
 meta = json.loads(Path("/home/juan/tfg/data/manifest.json").read_text())["_meta"]
-sizes = {n: int(sz * (1 - args.val_split)) for n, sz in meta["sizes"].items()}  # tamano de TRAIN real
+sizes = {n: int(sz * (1 - args.val_split)) for n, sz in meta["sizes"].items()}  # tamaño de train, sin la validación
 print(f"shards train (val_split={args.val_split}): {sizes} | budget={args.budget} "
       f"delta={args.delta} rounds={args.rounds} batch={args.batch}\n")
 
-# sample_rate y pasos/ronda por cliente
+# Tasa de muestreo y pasos por ronda de cada nodo.
 info = {}
 for n, sz in sizes.items():
     q = args.batch / sz
-    spr = steps_por_epoca(sz, args.batch)  # LOCAL_EPOCHS=1 -> pasos por ronda
+    spr = steps_por_epoca(sz, args.batch)  # con 1 época local, pasos por ronda
     info[n] = {"n": sz, "q": q, "steps_round": spr, "T_total": spr * args.rounds}
 
-# El peor caso (mayor epsilon a sigma fijo) no es obvio (mas q vs mas pasos).
-# Busqueda binaria de sigma tal que max_cliente epsilon(rounds) = budget. Misma
-# funcion que usa el cliente en runtime (src/common/dp.py) -> reproducible.
+# No es obvio qué nodo gasta más (un shard chico tiene q más alto, uno grande hace
+# más pasos), así que se busca sigma mirando el máximo. Misma función que el nodo.
 sigma = compute_sigma_federado(sizes, args.budget, args.delta, args.rounds, args.batch)
 print(f"==> sigma (noise_multiplier) = {sigma:.4f}\n")
 print("epsilon por cliente al final (rondas={}):".format(args.rounds))

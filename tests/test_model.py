@@ -1,9 +1,7 @@
 """
-Test del modelo: build_model() debe producir un ResNet-18 COMPATIBLE con Opacus
-(0 incompatibilidades de ModuleValidator), que es la garantía de los tres fixes
-obligatorios (BatchNorm→GroupNorm, ReLU no-inplace, suma residual no-inplace).
-
-Se usa pretrained=False para no depender de la descarga de pesos ImageNet.
+Pruebas del modelo: build_model() tiene que dar un ResNet-18 sin incompatibilidades
+para Opacus, con entrada de 1 canal y 14 salidas. Usan pretrained=False para no
+depender de la descarga de los pesos de ImageNet.
 """
 import torch
 

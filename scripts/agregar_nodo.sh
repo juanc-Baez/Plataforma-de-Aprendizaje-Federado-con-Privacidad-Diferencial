@@ -1,14 +1,11 @@
 #!/usr/bin/env bash
-# agregar_nodo.sh — Suma una institución nueva al consorcio, sin tocar las existentes.
-#
-#   1. Certificado X.509 del nodo, firmado por la CA EXISTENTE (no regenera la PKI:
-#      los certificados de los demás nodos siguen siendo válidos).
-#   2. Shard de datos con pacientes no usados (scripts/agregar_shard.py): los shards
-#      y el test de los nodos existentes quedan idénticos.
-#   3. docker/docker-compose.<nodo>.yml con el nodo y su sidecar mTLS (nginx).
+# Suma una institución nueva al consorcio sin tocar las que ya están:
+#   1. certificado del nodo firmado por la CA que ya existe (los demás siguen valiendo),
+#   2. shard de datos con pacientes que no usa ningún otro nodo (agregar_shard.py),
+#   3. docker/docker-compose.<nodo>.yml con el nodo y su sidecar nginx.
 #
 # Uso:
-#   bash scripts/agregar_nodo.sh node_4 [imagenes]      # imagenes: default 5000
+#   bash scripts/agregar_nodo.sh node_4 [imagenes]      # 5000 imágenes por defecto
 #
 # Después:
 #   docker compose -f docker/docker-compose.yml -f docker/docker-compose.daemon.yml \
@@ -35,7 +32,7 @@ fi
 
 PY="$ROOT/.venv/bin/python"; [[ -x "$PY" ]] || PY=python3
 
-# ---------- 2. Shard de datos (primero: si falla, no deja certificados sueltos) ----------
+# ---------- 2. Shard de datos (va primero para no dejar un certificado suelto si falla) ----------
 echo "==> Shard de datos"
 "$PY" "$ROOT/scripts/agregar_shard.py" "$NODE" --imagenes "$IMAGENES"
 

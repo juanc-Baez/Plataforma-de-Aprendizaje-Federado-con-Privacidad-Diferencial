@@ -1,10 +1,9 @@
 """
-Hiperparámetros de entrenamiento — fuente única, sin torch.
+Valores por defecto de los hiperparámetros, sobreescribibles por variable de entorno.
 
-Lo importan tanto el cliente (que ENTRENA con estos valores) como el agregador
-(que los REGISTRA en experiments.hiperparametros). Así la base refleja
-exactamente lo que se corrió. Tunear acá (un solo lugar) + `docker compose up --build`
-(el COPY de src es rápido, las deps quedan cacheadas) o por variable de entorno.
+Los usan el nodo para entrenar y el agregador para registrarlos en el experimento,
+así la base guarda lo mismo que se corrió. No importa torch. Lo que se elige en el
+panel tiene prioridad sobre estos valores.
 """
 import os
 
@@ -24,27 +23,27 @@ def _b(key: str, default: bool) -> bool:
     return v.strip().lower() not in ("0", "false", "no", "")
 
 
-SEED           = _i("TFG_SEED", 42)              # reproducibilidad
-LR             = _f("TFG_LR", 1e-3)              # Adam (pico del schedule)
-LR_SCHEDULE    = _b("TFG_LR_SCHEDULE", True)     # cosine decay del LR por ronda (mejor fine-tuning)
-BATCH_SIZE     = _i("TFG_BATCH_SIZE", 64)        # batch lógico (DP parte en físicos de 8 con BatchMemoryManager)
-AMP            = _b("TFG_AMP", True)             # mixed precision (Tensor Cores RTX 4060): +velocidad, -VRAM
-CACHE_IMAGES   = _b("TFG_CACHE_IMAGES", True)    # pre-cargar el shard decodificado en RAM (clave con num_workers=0)
-LOCAL_EPOCHS   = _i("TFG_LOCAL_EPOCHS", 1)       # 1 época/ronda: >1 alarga la cola del lock GPU y cruza el timeout gRPC. Compensar con MÁS rondas.
-PRETRAINED     = _b("TFG_PRETRAINED", True)      # init ImageNet (palanca grande de AUC + clave para DP)
-POS_WEIGHT_CAP = _f("TFG_POS_WEIGHT_CAP", 10.0)  # tope de n_neg/n_pos por clase (50 sobre-predecía positivos -> precision al piso)
-NUM_WORKERS    = _i("TFG_NUM_WORKERS", 0)        # 0 OBLIGATORIO en el cliente: gRPC NO es fork-safe; workers que forkean con gRPC activo abortan (SIGABRT).
-PIN_MEMORY     = _b("TFG_PIN_MEMORY", False)     # off: menos RAM fijada (el lock de GPU serializa, el overlap no aporta)
+SEED           = _i("TFG_SEED", 42)              # semilla, para que las corridas sean reproducibles
+LR             = _f("TFG_LR", 1e-3)              # Adam, pico del coseno
+LR_SCHEDULE    = _b("TFG_LR_SCHEDULE", True)     # decaimiento coseno del LR a lo largo de las rondas
+BATCH_SIZE     = _i("TFG_BATCH_SIZE", 64)        # lote lógico; con DP se parte en lotes físicos de MAX_PHYS_BATCH
+AMP            = _b("TFG_AMP", True)             # precisión mixta: más rápido y menos VRAM
+CACHE_IMAGES   = _b("TFG_CACHE_IMAGES", True)    # tener el shard decodificado en RAM (con num_workers=0 se nota)
+LOCAL_EPOCHS   = _i("TFG_LOCAL_EPOCHS", 1)       # con más de 1 la espera por la GPU supera el timeout de gRPC; mejor más rondas
+PRETRAINED     = _b("TFG_PRETRAINED", True)      # pesos de ImageNet; sube bastante el AUC y con DP es necesario
+POS_WEIGHT_CAP = _f("TFG_POS_WEIGHT_CAP", 10.0)  # tope de n_neg/n_pos por clase; con 50 predecía casi todo positivo
+NUM_WORKERS    = _i("TFG_NUM_WORKERS", 0)        # en el nodo tiene que ser 0: los workers hacen fork con gRPC activo y el proceso aborta
+PIN_MEMORY     = _b("TFG_PIN_MEMORY", False)     # el lock de GPU serializa a los nodos, así que no aporta
 
-# --- Privacidad diferencial (Opacus). OFF por default -> el baseline no cambia. ---
-DP_ENABLED       = _b("TFG_DP", False)              # activa DP-SGD en el cliente
-DP_SIGMA         = _f("TFG_DP_SIGMA", 0.0)          # noise_multiplier FIJO (lo calcula scripts/compute_sigma.py); 0 = sin ruido
-MAX_GRAD_NORM    = _f("TFG_MAX_GRAD_NORM", 1.0)     # clipping C por-muestra
-TARGET_DELTA     = _f("TFG_DELTA", 1e-5)            # delta del accountant
-PRESUPUESTO_EPS  = _f("TFG_EPS_BUDGET", 8.0)        # presupuesto epsilon (<=10); detiene el entrenamiento al alcanzarlo
-MAX_PHYS_BATCH   = _i("TFG_MAX_PHYS_BATCH", 8)      # lote fisico de BatchMemoryManager (cabe en VRAM)
-DP_PARTIAL       = _b("TFG_DP_PARTIAL", True)       # DP transfer learning: congela backbone, entrena solo head+GN (Tramer 2021). Imprescindible: full-model DP colapsa por ruido ~sqrt(d)
-DP_HEAD_LR       = _f("TFG_DP_HEAD_LR", 5e-2)       # LR alto para la cabeza bajo DP (pocos params + ruido -> necesita LR mayor)
+# Privacidad diferencial. Apagada por defecto; el panel la activa por experimento.
+DP_ENABLED       = _b("TFG_DP", False)              # entrenar con DP-SGD en el modo one-shot
+DP_SIGMA         = _f("TFG_DP_SIGMA", 0.0)          # sigma forzado; 0 = cada nodo lo calcula a partir del presupuesto
+MAX_GRAD_NORM    = _f("TFG_MAX_GRAD_NORM", 1.0)     # recorte del gradiente por muestra
+TARGET_DELTA     = _f("TFG_DELTA", 1e-5)            # delta de la garantía (ε, δ)
+PRESUPUESTO_EPS  = _f("TFG_EPS_BUDGET", 8.0)        # máximo 10; al alcanzarlo se deja de entrenar
+MAX_PHYS_BATCH   = _i("TFG_MAX_PHYS_BATCH", 8)      # lote físico de BatchMemoryManager, para que entre en la VRAM
+DP_PARTIAL       = _b("TFG_DP_PARTIAL", True)       # entrenar solo fc y GroupNorm bajo DP (ver dp.set_finetune_scope)
+DP_HEAD_LR       = _f("TFG_DP_HEAD_LR", 5e-2)       # con pocos parámetros y ruido hace falta un LR más alto
 
 
 def dp_hyperparams() -> dict:

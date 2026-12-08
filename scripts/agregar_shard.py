@@ -1,22 +1,19 @@
 """
-Agrega el shard de datos de un NODO NUEVO al manifest, sin tocar los existentes.
+Agrega el shard de datos de un nodo nuevo al manifest, sin tocar los existentes.
 
-Los shards de node_1..3, el test global y los test por nodo quedan IDENTICOS: los
-resultados ya reportados siguen siendo reproducibles. El shard nuevo se arma con
-pacientes del train/val oficial de NIH que NO estan en ningun shard ni en el test
-(disjuntos por paciente: ningun paciente aparece en dos nodos).
-
-Perfil: muestra aleatoria (con semilla) de esos pacientes -> distribucion cercana a
-la global del dataset (a diferencia de node_1..3, que son non-IID por diseño).
+Los shards de node_1..3 y los tests quedan iguales, así los resultados ya
+reportados se pueden repetir. El shard nuevo sale de pacientes del train/val de NIH
+que no están en ningún otro shard ni en el test, elegidos al azar con semilla; por
+eso su distribución se parece a la del dataset completo y no es sesgada como la de
+node_1..3.
 
 Uso:
-    python scripts/agregar_shard.py node_4                 # 5000 imagenes (default)
+    python scripts/agregar_shard.py node_4                 # 5000 imágenes por defecto
     python scripts/agregar_shard.py node_4 --imagenes 3500
-    python scripts/agregar_shard.py node_4 --quitar        # revierte (saca el shard)
+    python scripts/agregar_shard.py node_4 --quitar        # saca el shard
 
-Tamaño: el sigma de DP se calcula para el nodo PEOR CASO (el shard mas chico). Con
->= 3333 imagenes (tamaño de node_2) el nodo nuevo no cambia el sigma de las corridas
-de 3 nodos ya reportadas aunque se lo incluya.
+Con 3333 imágenes o más (el tamaño de node_2) el nodo nuevo no es el más chico, y
+sumarlo no cambia el sigma de las corridas de 3 nodos.
 """
 import argparse
 import csv

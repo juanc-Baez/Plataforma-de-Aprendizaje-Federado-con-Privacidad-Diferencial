@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
 """
-Entrena un modelo MONO-NODO por cada shard, para medir el costo del aislamiento.
-Cada modelo ve SOLO los datos de su nodo -> mide cuanto cae fuera de su
-distribucion vs el federado (que ve los tres).
+Entrena un modelo por nodo, solo con los datos de ese nodo, para compararlo con el
+federado en la evaluación cruzada.
 
-Receta IDENTICA al baseline federado (unica diferencia = aislamiento, no la receta):
-  build_model(pretrained=True) ResNet-18 GroupNorm 1-canal | Adam LR=1e-3 cosine |
-  pos_weight=n_neg/n_pos capado a 10 | BCEWithLogitsLoss | AMP | seed 42 |
-  normalizacion por defecto del dataset (0.449/0.226).
+Usa la misma receta que el federado sin DP (ResNet-18 preentrenado, Adam 1e-3 con
+coseno, pos_weight con tope 10, AMP, semilla 42), así la única diferencia es el
+aislamiento. 30 épocas equivalen a las 30 rondas de 1 época del federado.
 
-Computo comparable: 30 epocas sobre el shard propio = 30 rondas x 1 epoca local del
-federado (mismo numero de pasadas por los datos del nodo).
-
-num_workers=0: en WSL los workers del DataLoader hacen deadlock; cache_images
-compensa la velocidad. Salida: modelo_solo_<node>_seed42.pth + .meta.json.
+num_workers=0 porque en WSL los workers del DataLoader se traban; el caché de
+imágenes compensa. Guarda modelo_solo_<nodo>_seed42.pth y su .meta.json.
 """
 import sys, os, time, math, json, argparse
 import numpy as np, torch, torch.nn as nn

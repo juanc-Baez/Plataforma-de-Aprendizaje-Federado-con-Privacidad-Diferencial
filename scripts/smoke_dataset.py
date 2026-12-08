@@ -1,13 +1,7 @@
 """
-Smoke-test del ChestXrayDataset.
-
-Verifica que cada nodo carga imagenes y devuelve el formato correcto:
-  - tensor [1, 224, 224] de float32
-  - vector multi-hot de 14 etiquetas (NO la patologia dominante usada en particion)
-  - No Finding = vector todo-ceros
-  - valores solo 0.0 y 1.0
-
-Prerequisito: data/manifest.json generado por scripts/partition.py.
+Prueba rápida del dataset: que cada nodo cargue imágenes [1, 224, 224] y vectores
+de 14 etiquetas con valores 0 o 1 (No Finding en cero). Necesita el manifest que
+genera scripts/partition.py.
 
 Uso:
     python scripts/smoke_dataset.py

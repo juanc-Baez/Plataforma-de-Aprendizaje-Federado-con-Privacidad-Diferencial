@@ -1,21 +1,12 @@
 """
-Utilidades de Privacidad Diferencial (Opacus) — lado cliente.
+Privacidad diferencial del lado del nodo, con Opacus.
 
-Diseno de accounting FEDERADO (decision central):
-  - sigma (noise_multiplier) FIJO para todo el entrenamiento, calculado una vez para
-    que el cliente PEOR caso (mayor sample_rate q=B/n -> shard mas chico) llegue al
-    presupuesto epsilon en el numero de rondas previsto. NO se usa
-    make_private_with_epsilon por ronda (gastaria el presupuesto entero cada ronda).
-  - Cada cliente entrena con ese sigma fijo (DP-SGD real) y calcula su epsilon
-    ACUMULADA analiticamente: cuenta total = server_round * pasos_por_epoca, con su
-    propio q. Reporta epsilon_local; el server toma el max como epsilon del sistema.
-  - Modelo de privacidad: sample-level subsampled-Gaussian por cliente (a declarar
-    explicito en el documento). epsilon del sistema = max sobre clientes
-    (garantia por-muestra peor caso).
+Sigma es el mismo en todas las rondas: se elige para que el nodo que más
+privacidad gasta llegue al presupuesto ε justo en la última. No uso
+make_private_with_epsilon por ronda porque gastaría el presupuesto entero en cada
+una. Cada nodo informa su ε acumulado y el agregador se queda con el máximo.
 
-IMPORTANTE: importa torch/opacus -> SOLO en imagenes con torch (cliente, evaluador,
-scripts). NUNCA en el agregador (imagen sin torch). El agregador recibe epsilon ya
-calculada del cliente via las metricas de fit.
+Importa torch y opacus, por eso el agregador no lo usa.
 """
 from typing import Tuple
 
@@ -23,9 +14,9 @@ from opacus import PrivacyEngine
 from opacus.accountants import create_accountant
 from opacus.accountants.utils import get_noise_multiplier
 
-# PRV = accountant por default de PrivacyEngine en Opacus 1.6 (mas ajustado que RDP).
-# Usar el MISMO en todos lados (sigma, epsilon reportada) para que el epsilon analitico
-# coincida con privacy_engine.get_epsilon() y no se sobre-ruidee el modelo.
+# PRV es el accountant por defecto de Opacus 1.6 y es más ajustado que RDP. Uso el
+# mismo para calcular sigma y para informar ε, así coincide con
+# privacy_engine.get_epsilon() y no se agrega más ruido del necesario.
 ACCOUNTANT = "prv"
 
 
@@ -36,9 +27,9 @@ def steps_por_epoca(n_muestras: int, batch_size: int) -> int:
 
 def cumulative_epsilon(sigma: float, sample_rate: float, total_steps: int,
                        delta: float) -> float:
-    """epsilon acumulada para DP-SGD con (sigma, q, T pasos) via el accountant de Opacus
-    (PRV). Pasos identicos componen a una sola entrada de T pasos -> equivale a un
-    accountant persistido a lo largo de las rondas (verificado vs get_epsilon)."""
+    """ε acumulado de DP-SGD para (sigma, q, T pasos) con el accountant PRV. Como
+    todos los pasos son iguales, entran como una sola entrada de T pasos; da lo
+    mismo que un accountant que se va actualizando ronda a ronda."""
     acc = create_accountant(ACCOUNTANT)
     acc.history = [(sigma, sample_rate, int(total_steps))]
     return float(acc.get_epsilon(delta=delta))
@@ -46,7 +37,7 @@ def cumulative_epsilon(sigma: float, sample_rate: float, total_steps: int,
 
 def compute_sigma(budget_epsilon: float, delta: float, sample_rate: float,
                   total_steps: int) -> float:
-    """sigma tal que (q, T pasos) alcanza budget_epsilon bajo el MISMO accountant (PRV)."""
+    """Sigma con el que (q, T pasos) llega a budget_epsilon, con el mismo accountant."""
     return float(get_noise_multiplier(
         target_epsilon=budget_epsilon, target_delta=delta,
         sample_rate=sample_rate, steps=int(total_steps), accountant=ACCOUNTANT,
@@ -55,14 +46,12 @@ def compute_sigma(budget_epsilon: float, delta: float, sample_rate: float,
 
 def compute_sigma_federado(shard_sizes: dict, budget_epsilon: float, delta: float,
                            rounds: int, batch_size: int) -> float:
-    """sigma FIJO tal que el cliente PEOR CASO (mayor q=batch/n, shard mas chico)
-    alcanza budget_epsilon en `rounds` rondas. Busqueda binaria sobre sigma (misma
-    logica que scripts/compute_sigma.py, extraida aca para que el cliente pueda
-    derivar el MISMO sigma en runtime sin coordinacion de red: todos los nodos leen
-    el mismo manifest publico (shard_sizes = manifest['_meta']['sizes'], sizes de
-    TODOS los nodos, no solo el propio) y son deterministas -> mismo resultado.
+    """Sigma con el que el nodo que más gasta llega a budget_epsilon en `rounds`
+    rondas, por búsqueda binaria. Todos los nodos parten del mismo manifest y el
+    cálculo es determinista, así que obtienen el mismo sigma sin comunicarse.
+    scripts/compute_sigma.py usa esta misma función.
 
-    shard_sizes: {node_id: n_train} de todos los nodos del consorcio."""
+    shard_sizes: {node_id: n_train} de los nodos que entrenan."""
     info = {
         n: (batch_size / sz, steps_por_epoca(sz, batch_size) * rounds)
         for n, sz in shard_sizes.items()
@@ -83,13 +72,14 @@ def compute_sigma_federado(shard_sizes: dict, budget_epsilon: float, delta: floa
 
 
 def set_finetune_scope(model) -> int:
-    """DP transfer learning (Tramer & Boneh 2021, De 2022): congela el backbone
-    (convs ImageNet) y deja entrenable SOLO la cabeza (fc) + los parametros affine de
-    GroupNorm. Reduce d de 11.2M a ~20k -> el ruido DP (~sqrt(d)) pasa a regimen
-    aprendible. Devuelve el numero de parametros entrenables. Llamar ANTES de make_private.
+    """DP transfer learning: congela el backbone preentrenado y deja entrenables solo
+    la capa fc y los parámetros afines de GroupNorm, unos 17 mil de 11,2 millones. El
+    ruido de DP crece con la cantidad de parámetros, y con el modelo completo no
+    aprendía. Llamar antes de make_private. Devuelve la cantidad de parámetros
+    entrenables.
 
-    Importante: usar el MISMO scope en la condicion sin-DP (baseline de capacidad
-    reducida) para que la comparacion aisle el costo de la privacidad."""
+    Para comparar con una corrida sin DP hay que usar el mismo alcance, así la
+    diferencia se debe solo a la privacidad."""
     import torch.nn as nn
     for p in model.parameters():
         p.requires_grad = False

@@ -1,22 +1,15 @@
 #!/usr/bin/env python3
 """
-Evaluacion cruzada: costo del aislamiento vs. valor de la federacion.
+Evaluación cruzada: cuánto se pierde entrenando aislado y cuánto aporta federar.
 
-Matriz: 4 modelos x 4 test sets.
-  modelos  = {solo_node_1, solo_node_2, solo_node_3, federado_sinDP}
-  test sets= {test_node_1, test_node_2, test_node_3, test (global)}
+Evalúa 4 modelos (solo_node_1, solo_node_2, solo_node_3 y federado_sinDP) sobre 4
+tests (test_node_1, test_node_2, test_node_3 y el global). Un modelo entrenado con
+los datos de una sola institución rinde bien en su propio test y cae en los de los
+otros; el federado debería rendir parejo en todos. Comparo esa caída y no el AUC
+absoluto.
 
-Lo que demuestra:
-  - cada mono-nodo rinde alto en SU test (diagonal, in-distribution) y cae fuera (out).
-    Esa caida es el sesgo del aislamiento: un modelo entrenado con datos de una sola
-    institucion generaliza mal a poblaciones distintas (Zech 2018 / Yu 2022).
-  - el federado rinde mas parejo sobre todas las distribuciones (sin desplome out).
-    Esa es la generalizacion que aporta la diversidad.
-Metrica clave: caida out-dist de cada mono vs la del federado (comparacion RELATIVA,
-robusta al AUC absoluto de 0.66).
-
-Receta de evaluacion identica al baseline: ResNet-18 build_model, normalizacion default
-(0.449/0.226), AUC macro de src/common/metrics (None para clases ausentes, promedia validas).
+Usa la misma evaluación que el baseline: build_model, la normalización por defecto
+y el AUC macro de src/common/metrics.
 """
 import sys, json, time
 from pathlib import Path
@@ -103,19 +96,17 @@ for m, own in mono_map.items():
 fed_por_nodo = {t: round(auc("federado_sinDP", t),4) for t in ["test_node_1","test_node_2","test_node_3"]}
 fed_vals = list(fed_por_nodo.values())
 
-# Lift de la federacion: cuanto sube el federado vs el mono EN EL TEST PROPIO de cada nodo.
-# (el hallazgo clave: la federacion supera al aislamiento incluso en la cancha de cada nodo)
+# Cuánto mejora el federado respecto de cada mono-nodo en el test propio de ese nodo.
 lift_federacion = {}
 for m, own in mono_map.items():
     lift_federacion[own] = round(auc("federado_sinDP", own) - auc(m, own), 4)
 
-# Dos fenomenos distintos del aislamiento (el promedio 0.007 los aplana):
-#  - domain shift de etiquetas: nodo con datos suficientes, cae fuera de su distribucion
-#  - deficit de capacidad: nodo con pocos datos, malo en TODAS las distribuciones
+# El aislamiento se ve de dos formas que el promedio esconde: un nodo con datos
+# suficientes cae fuera de su distribución, y uno con pocos datos rinde mal en todas.
 interpretacion_mono = {}
 for m, own in mono_map.items():
     d = detalle_mono[m]
-    if d["in_dist"] < 0.62:   # rinde mal incluso in-dist -> no es OOD, es falta de datos/capacidad
+    if d["in_dist"] < 0.62:   # si rinde mal hasta en su propio test, el problema son los pocos datos
         tipo = "deficit_capacidad (pocos datos: malo en todas las distribuciones)"
     elif d["caida"] >= 0.01:
         tipo = "domain_shift_etiquetas (cae fuera de su distribucion)"
@@ -141,8 +132,8 @@ analisis = {
     "federado_test_global": round(auc("federado_sinDP", "test"), 4),
 }
 
-# Matriz por patologia-HOGAR: en su test propio, mono vs federado en las patologias
-# especialidad de cada nodo (donde el efecto in/out deberia verse mas que en el macro).
+# Mono vs federado en las patologías en que se especializa cada nodo, sobre su test
+# propio; ahí la diferencia debería notarse más que en el promedio.
 import json as _json
 home_node = _json.loads(Path("/home/juan/tfg/data/manifest.json").read_text())["_meta"]["home_node"]
 por_patologia_hogar = {}

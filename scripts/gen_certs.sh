@@ -1,16 +1,13 @@
 #!/usr/bin/env bash
-# gen_certs.sh — Genera la PKI mTLS para el consorcio federado.
-#
-# Produce en certs/ (excluido de git por .gitignore):
-#   ca.key / ca.crt          Autoridad Certificadora del consorcio
-#   server.key / server.crt  Agregador Flower
-#   node_1..3.key / .crt     Nodos cliente
+# Genera los certificados del consorcio en certs/ (que no se sube a git):
+#   ca.key / ca.crt          autoridad certificadora
+#   server.key / server.crt  agregador
+#   node_1..3.key / .crt     nodos
 #
 # Uso:
 #   bash scripts/gen_certs.sh
 #
-# Prerequisito: openssl instalado (viene por defecto en Ubuntu).
-# Correr UNA SOLA VEZ. Si se regeneran los certs hay que redistribuirlos.
+# Se corre una sola vez: si se vuelven a generar, hay que repartirlos de nuevo.
 
 set -euo pipefail
 
@@ -18,7 +15,7 @@ CERTS_DIR="$(cd "$(dirname "$0")/.." && pwd)/certs"
 mkdir -p "$CERTS_DIR"
 cd "$CERTS_DIR"
 
-DAYS=3650        # 10 años — suficiente para el prototipo
+DAYS=3650        # 10 años de validez
 BITS=4096
 SUBJ_PREFIX="/C=AR/ST=Cordoba/L=Cordoba/O=ConsorcioDiagnosticoFederado"
 
@@ -36,13 +33,13 @@ openssl req -new -x509 -days $DAYS \
 gen_entity() {
     local NAME="$1"
     local CN="$2"
-    local SAN="$3"     # Subject Alternative Name (requerido por gRPC)
+    local SAN="$3"     # nombres alternativos; gRPC los exige
 
     echo "--> ${NAME}: clave + CSR + cert firmado por CA"
 
     openssl genrsa -out "${NAME}.key" $BITS 2>/dev/null
 
-    # CSR con SAN en extension (obligatorio para TLS moderno y gRPC)
+    # Pedido de firma; el SAN se agrega al firmar
     openssl req -new \
         -key "${NAME}.key" \
         -out "${NAME}.csr" \
@@ -61,7 +58,7 @@ gen_entity() {
 }
 
 # ---------- Servidor (agregador) ----------
-# SAN incluye el nombre del servicio Docker ("aggregator") y localhost para pruebas locales
+# El SAN lleva el nombre del servicio Docker (aggregator) y localhost para probar local
 gen_entity "server" "aggregator" "DNS:aggregator,DNS:localhost,IP:127.0.0.1"
 
 # ---------- Nodos cliente ----------
@@ -81,7 +78,7 @@ for NAME in server node_1 node_2 node_3; do
     fi
 done
 
-# Permisos: claves privadas solo legibles por el owner
+# Las claves privadas solo las puede leer el dueño
 chmod 600 ./*.key
 
 echo ""

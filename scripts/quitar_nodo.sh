@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
-# quitar_nodo.sh — Revierte scripts/agregar_nodo.sh para un nodo agregado.
+# Deshace scripts/agregar_nodo.sh: borra los contenedores del nodo y su sidecar, su
+# shard del manifest, su archivo de compose y su certificado.
 #
-#   - Baja y borra los contenedores del nodo y su sidecar.
-#   - Quita su shard del manifest y su archivo de compose.
-#   - Borra su certificado y clave de certs/.
-#
-# No toca los nodos de la partición original (node_1..3) ni la base de datos: el
-# padrón y el historial de experimentos en los que participó se conservan
-# (trazabilidad). Desde el panel simplemente deja de estar disponible para elegirlo.
+# No toca node_1..3 ni la base: el nodo sigue en el padrón y en el historial de los
+# experimentos donde participó. Como sigue en el padrón, en Configuración aparece
+# tildado y hay que destildarlo.
 #
 # Uso: bash scripts/quitar_nodo.sh node_4
 

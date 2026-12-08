@@ -1,33 +1,15 @@
 """
-Agregador Flower — coordina el entrenamiento federado (FedAvg) y persiste el
-historial de cada ronda.
+Agregador: coordina las rondas con FedAvg y guarda cada ronda en la base.
 
-Coordina las rondas FedAvg y, al cerrar cada una, persiste las metricas via
-`MetricsRepository` (global + detalle por nodo). El padron de nodos se siembra
-con `NodeRegistry` a partir de los certificados del consorcio.
+Con --daemon espera a que el panel inicie un experimento; sin --daemon toma el
+último configurado (o crea uno por defecto) y lo corre una vez. Corta antes de
+tiempo si se agota el presupuesto ε o si el operador lo detiene desde el panel.
 
-Ciclo de vida del experimento (EXPERIMENTS.estado):
-  - lee la configuracion mas reciente con get_latest_configured() (la deja el
-    formulario del panel; si no hay ninguna, crea una por defecto para poder
-    correr end-to-end sin el panel).
-  - iniciar_experimento() -> en_curso al arrancar.
-  - finalizar_experimento() -> completado al agotar las rondas.
-  - detener_experimento(..., fallido) si la federacion aborta.
+Flower escucha sin TLS en la red interna. El mTLS con los nodos lo hace el sidecar
+nginx aggregator_proxy, porque Flower no autentica clientes por certificado (ver
+docker/nginx/aggregator_proxy.conf).
 
-Seguridad: el agregador corre gRPC EN CLARO en la red interna. El mTLS X.509
-lo termina el sidecar nginx `aggregator_proxy` (ssl_verify_client on) —
-Flower no soporta autenticacion de clientes por certificado, asi que esa
-responsabilidad se delega al proxy. Ver docker/nginx/aggregator_proxy.conf.
-
-Campos por ronda que este archivo completa:
-  - loss_global + metricas por nodo (loss_local, num_samples, participated).
-  - auc_global / accuracy_global: los completa `ModelEvaluator` tras la
-    federacion, sobre el test global (mas confiable que el promedio de
-    validaciones locales).
-  - epsilon_accumulated: lo reportan los clientes cuando el experimento usa
-    privacidad diferencial (ver dp.py).
-
-Uso (dentro del contenedor o directo):
+Uso:
     python -m src.server.server --rounds 2 --min-clients 3 --port 9092
 """
 import argparse
@@ -55,10 +37,8 @@ log = logging.getLogger(__name__)
 
 
 def weighted_average(metrics: List[Tuple[int, Metrics]]) -> Metrics:
-    """
-    Agrega metricas de los clientes ponderando por cantidad de ejemplos. Ignora
-    valores no numericos (p. ej. 'node_id', que el cliente reporta como string).
-    """
+    """Promedio de las métricas de los nodos ponderado por cantidad de ejemplos.
+    Ignora los valores que no son números, como node_id."""
     total = sum(n for n, _ in metrics)
     if total == 0:
         return {}
@@ -71,34 +51,29 @@ def weighted_average(metrics: List[Tuple[int, Metrics]]) -> Metrics:
 
 
 class Aggregator(fl.server.strategy.FedAvg):
-    """
-    Estrategia FedAvg que persiste cada ronda. Al cerrar `aggregate_fit` guarda
-    la ronda de forma atomica via MetricsRepository, incluyendo el detalle por
-    nodo y los nodos que NO participaron (participated=0, sin interpolar).
-    """
+    """FedAvg que además guarda cada ronda en la base, con el detalle por nodo. Los
+    nodos que no participaron quedan con participated=0."""
 
     def __init__(self, repo: MetricsRepository, registry: NodeRegistry,
                  run_id: str, presupuesto_epsilon: float = 10.0,
                  nodos: Optional[List[str]] = None, **kwargs):
         super().__init__(**kwargs)
-        # Nodos que el operador eligio para ESTE experimento. None = todos los
-        # conectados (experimentos sin seleccion, p.ej. el modo one-shot por terminal).
+        # Nodos elegidos en el panel. None = todos los conectados (modo one-shot).
         self.nodos = list(nodos) if nodos else None
         self._node_id_por_cid: Dict[str, str] = {}
         self.repo = repo
         self.registry = registry
         self.run_id = run_id
-        self.presupuesto_epsilon = presupuesto_epsilon  # del experimento, NO de config global
-        self.latest_parameters = None  # modelo global final (para el ModelEvaluator)
-        # DP: tracking del presupuesto epsilon (lo reportan los clientes via metrics).
+        self.presupuesto_epsilon = presupuesto_epsilon  # el del experimento
+        self.latest_parameters = None  # modelo global de la última ronda, para el evaluador
+        # ε acumulado y estado del presupuesto, según lo que informan los nodos.
         self.epsilon_accumulated = None
         self.budget_exceeded = False
         self.noise_multiplier_persistido = False
-        self._stop_reason = None   # 'presupuesto' (ε) | 'operador' (panel) — unifican el corte
+        self._stop_reason = None   # 'presupuesto' o 'operador'
 
     def _debe_cortar(self) -> bool:
-        """Corte de la federacion: presupuesto ε agotado (DP) o detencion pedida
-        desde el panel. Las dos causas convergen aca en un unico chequeo."""
+        """True si se agotó el presupuesto ε o si el operador pidió detener."""
         if self.budget_exceeded:
             self._stop_reason = self._stop_reason or "presupuesto"
             return True
@@ -108,22 +83,22 @@ class Aggregator(fl.server.strategy.FedAvg):
         return False
 
     def _node_id(self, client) -> Optional[str]:
-        """node_id institucional de una conexion Flower (el cid es efimero: cambia en
-        cada reconexion). Se pregunta una vez por conexion via get_properties."""
+        """node_id de una conexión. El cid de Flower cambia en cada reconexión, así
+        que se le pregunta al nodo una vez por conexión."""
         if client.cid not in self._node_id_por_cid:
             try:
                 res = client.get_properties(GetPropertiesIns(config={}), timeout=30,
                                             group_id=None)
                 self._node_id_por_cid[client.cid] = str(res.properties.get("node_id", ""))
-            except Exception as exc:  # noqa: BLE001 — conexion caida: se reintenta luego
+            except Exception as exc:  # noqa: BLE001 — conexión caída, se reintenta después
                 log.warning("No se pudo identificar al cliente %s: %s", client.cid, exc)
                 return None
         return self._node_id_por_cid[client.cid]
 
     def _clientes_del_experimento(self, client_manager) -> list:
-        """Proxies de los nodos elegidos para el experimento. Espera hasta que esten
-        TODOS conectados (un nodo conectado pero no elegido queda ocioso). Devuelve []
-        si mientras tanto se pide cortar."""
+        """Conexiones de los nodos elegidos. Espera a que estén todos; un nodo
+        conectado que no fue elegido queda sin trabajo. Devuelve [] si mientras
+        tanto hay que cortar."""
         faltantes_avisados = None
         while True:
             if self._debe_cortar():
@@ -140,12 +115,12 @@ class Aggregator(fl.server.strategy.FedAvg):
                 log.info("Esperando que se conecten los nodos del experimento: %s",
                          ", ".join(faltan))
                 faltantes_avisados = faltan
-            # Despierta ante una conexion nueva o cada 10 s (re-chequea el corte).
+            # Vuelve a mirar con cada conexión nueva o cada 10 s.
             client_manager.wait_for(client_manager.num_available() + 1, timeout=10)
 
     def configure_fit(self, server_round, parameters, client_manager):
-        # Si hay que cortar, no se entrega trabajo a los clientes -> Flower no entrena
-        # esa ronda (halt real, mid-run). Sirve para el corte por ε y por operador.
+        # Si hay que cortar no se reparte trabajo: Flower recorre las rondas que
+        # quedan sin entrenar.
         if self._debe_cortar():
             log.info("Ronda %d: corte por %s -> sin entrenamiento.", server_round, self._stop_reason)
             return []
@@ -169,16 +144,16 @@ class Aggregator(fl.server.strategy.FedAvg):
 
     def aggregate_fit(self, server_round, results, failures):
         if not results and self._stop_reason:
-            # Ronda no-op tras el corte (configure_fit devolvio []): no persistir vacia.
+            # Ronda vacía después del corte: no se guarda.
             return None
         if failures:
             log.warning("Ronda %d: %d clientes fallaron.", server_round, len(failures))
         log.info("Ronda %d: agregando pesos de %d clientes.", server_round, len(results))
         aggregated = super().aggregate_fit(server_round, results, failures)
         if aggregated is not None and aggregated[0] is not None:
-            self.latest_parameters = aggregated[0]  # ultima ronda = modelo final
+            self.latest_parameters = aggregated[0]  # queda el modelo de la última ronda
 
-        # Detalle por nodo (los que SI participaron en esta ronda).
+        # Detalle de los nodos que participaron en esta ronda.
         node_metrics: List[Dict] = []
         losses: List[Tuple[int, float]] = []
         eps_locales: List[float] = []
@@ -186,7 +161,7 @@ class Aggregator(fl.server.strategy.FedAvg):
         for client_proxy, fit_res in results:
             m = fit_res.metrics or {}
             node_id = str(m.get("node_id", client_proxy.cid))
-            self.registry.ensure_registered(node_id)  # defensa FK
+            self.registry.ensure_registered(node_id)  # por la FK de node_round_metrics
             loss_local = float(m["loss"]) if "loss" in m else None
             eps_local = float(m["epsilon_local"]) if "epsilon_local" in m else None
             num = int(fit_res.num_examples)
@@ -202,33 +177,28 @@ class Aggregator(fl.server.strategy.FedAvg):
             if "sigma" in m:
                 sigmas.append(float(m["sigma"]))
 
-        # epsilon del SISTEMA = max sobre clientes (garantia por-muestra peor caso).
+        # El ε del sistema es el del nodo que más gastó.
         epsilon_accumulated = max(eps_locales) if eps_locales else None
         if epsilon_accumulated is not None:
             self.epsilon_accumulated = epsilon_accumulated
             if not self.noise_multiplier_persistido and sigmas:
-                # Persiste el sigma REAL aplicado (reportado por los clientes; puede
-                # venir de un override manual o derivado dinamicamente del presupuesto
-                # de ESTE experimento — ver client.py:fit()), no un valor global fijo.
+                # Sigma que informaron los nodos en la primera ronda con DP.
                 self.repo.guardar_noise_multiplier(self.run_id, sigmas[0])
                 self.noise_multiplier_persistido = True
-            # Tolerancia 0.05: sigma se calibra para que eps llegue AL presupuesto en la
-            # ultima ronda, pero el accountant queda marginalmente por debajo del objetivo
-            # (p.ej. 7.996) por el redondeo del tamano de shard (n_train = n - int(0.1n)).
-            # Se considera el presupuesto alcanzado dentro de esa tolerancia (eps <= budget).
+            # Con sigma calibrado, en la última ronda ε queda apenas por debajo del
+            # presupuesto (por ejemplo 7,996 con presupuesto 8), así que se da por
+            # alcanzado con una tolerancia de 0,05.
             if epsilon_accumulated >= self.presupuesto_epsilon - 0.05:
                 self.budget_exceeded = True
 
-        # Nodos del experimento (o del padron, si no hubo seleccion) que NO participaron
-        # esta ronda: se registran explicitos en vez de dejarlos ausentes, para no tener
-        # que interpolar despues.
+        # Los nodos que no participaron también se registran, con participated=0.
         presentes = {nm["node_id"] for nm in node_metrics}
         esperados = self.nodos or [n["node_id"] for n in self.repo.listar_nodos()]
         for node_id in esperados:
             if node_id not in presentes:
                 node_metrics.append({"node_id": node_id, "participated": 0})
 
-        # Perdida global = promedio ponderado de las perdidas locales (FedAvg).
+        # Pérdida global: promedio de las locales ponderado por ejemplos.
         tot = sum(n for n, _ in losses)
         loss_global = sum(n * l for n, l in losses) / tot if tot else None
 
@@ -244,7 +214,7 @@ class Aggregator(fl.server.strategy.FedAvg):
                      f"{loss_global:.4f}" if loss_global is not None else "n/a",
                      f"{epsilon_accumulated:.3f}" if epsilon_accumulated is not None else "n/a",
                      len(node_metrics))
-        except Exception as exc:  # el rollback ya ocurrio dentro de guardar_ronda; marcar fallida
+        except Exception as exc:  # guardar_ronda ya hizo rollback
             log.error("Ronda %d: fallo de persistencia (%s). Marcando fallida.",
                       server_round, exc)
             self.repo.marcar_ronda_fallida(self.run_id, server_round)
@@ -257,7 +227,7 @@ class Aggregator(fl.server.strategy.FedAvg):
             loss, metrics = aggregated
             auc = metrics.get("auc")
             acc = metrics.get("accuracy")
-            # Rellena auc_global/accuracy_global de la ronda para la curva del panel.
+            # AUC y accuracy de validación de la ronda, para la curva del panel.
             self.repo.actualizar_eval_ronda(self.run_id, server_round, auc, acc)
             log.info("Ronda %d: eval loss=%.4f | AUC_val=%s | acc=%s", server_round, loss,
                      f"{auc:.4f}" if auc is not None else "n/a",
@@ -267,41 +237,32 @@ class Aggregator(fl.server.strategy.FedAvg):
 
 def build_strategy(repo: MetricsRepository, registry: NodeRegistry, run_id: str,
                    min_clients: int, total_rounds: int, exp: Dict) -> fl.server.strategy.Strategy:
-    """
-    Construye la estrategia FedAvg del agregador. La configuracion de privacidad
-    diferencial (si la corrida usa DP-SGD, el presupuesto epsilon, delta y la norma
-    de recorte) se lee del experimento (`exp`): la columna `presupuesto_epsilon` y
-    el JSON `hiperparametros`. En el modo one-shot, `_resolver_experimento` puebla
-    esos mismos campos desde variables de entorno al crear el experimento por defecto.
-    """
+    """Arma la estrategia con la configuración del experimento: DP, presupuesto,
+    delta, recorte, lote, LR, épocas y nodos salen de `exp`, no del entorno."""
     hp = exp.get("hiperparametros") or {}
     dp_enabled = bool(hp.get("dp_enabled", False))
     presupuesto_epsilon = float(exp.get("presupuesto_epsilon") or config.PRESUPUESTO_EPS)
     max_grad_norm = float(hp.get("max_grad_norm", config.MAX_GRAD_NORM))
     delta = float(hp.get("delta", config.TARGET_DELTA))
-    # noise_multiplier > 0 en hiperparametros = override manual (reproducir un sigma
-    # conocido, calculado externamente y fijado por variable de entorno). 0/ausente
-    # = el cliente lo deriva dinamicamente del presupuesto (dp.compute_sigma_federado).
+    # Un noise_multiplier > 0 fuerza sigma (para repetir una corrida con un sigma
+    # conocido). Con 0 cada nodo lo calcula a partir del presupuesto.
     noise_multiplier_override = float(hp.get("noise_multiplier", 0.0))
-    # Lote y LR del EXPERIMENTO (lo que el operador eligio en el panel, o el entorno en
-    # el modo one-shot). Viajan a los nodos en cada ronda: lo registrado en
-    # experiments.hiperparametros es lo que efectivamente se entrena.
+    # Se mandan a los nodos en cada ronda, así se entrena con lo que quedó registrado.
     batch_size = int(hp.get("batch_size", config.BATCH_SIZE))
     learning_rate = float(hp.get("learning_rate", config.LR))
     local_epochs = int(hp.get("local_epochs", config.LOCAL_EPOCHS))
-    # Nodos elegidos en el panel. Si hay seleccion, la federacion espera exactamente
-    # esos nodos (min_clients = cuantos son) y sigma se calcula solo sobre sus shards.
+    # Con nodos elegidos en el panel se espera exactamente a esos.
     nodos = list(hp.get("nodos") or []) or None
     if nodos:
         min_clients = len(nodos)
 
     def fit_config(server_round: int) -> Dict:
-        # Manda la ronda + el total al cliente para su schedule de LR (cosine decay).
+        # La ronda y el total le sirven al nodo para el LR coseno.
         c = {"server_round": server_round, "total_rounds": total_rounds,
              "batch_size": batch_size, "learning_rate": learning_rate,
              "local_epochs": local_epochs}
         if nodos:
-            # Flower solo admite escalares en el config -> lista separada por comas.
+            # El config de Flower solo acepta escalares.
             c["nodos"] = ",".join(nodos)
         if dp_enabled:
             c.update({
@@ -329,11 +290,8 @@ def build_strategy(repo: MetricsRepository, registry: NodeRegistry, run_id: str,
 
 
 def _resolver_experimento(repo: MetricsRepository, rounds_cli: int) -> Tuple[str, int]:
-    """
-    Toma el experimento 'configurado' mas reciente (lo deja el formulario del
-    panel). Si no hay ninguno, crea uno por defecto para poder correr end-to-end
-    sin pasar por el panel. Devuelve (run_id, num_rounds).
-    """
+    """Modo one-shot: toma el último experimento configurado o, si no hay, crea uno
+    con los valores del entorno. Devuelve (run_id, num_rounds)."""
     exp = repo.obtener_ultimo_configurado()
     if exp is None:
         hp = {"num_rounds": rounds_cli, **config.training_hyperparams()}
@@ -355,7 +313,7 @@ def _resolver_experimento(repo: MetricsRepository, rounds_cli: int) -> Tuple[str
 
 
 def _seed_registry(repo: MetricsRepository) -> NodeRegistry:
-    """Siembra el padron del consorcio desde los certificados. Se corre una sola vez al arrancar."""
+    """Carga el padrón de nodos a partir de los certificados, al arrancar."""
     registry = NodeRegistry(repo)
     certs_dir = Path(os.environ.get("TFG_CERTS_DIR", "/app/certs"))
     if certs_dir.exists():
@@ -368,7 +326,7 @@ def _seed_registry(repo: MetricsRepository) -> NodeRegistry:
 
 def _correr_experimento(repo: MetricsRepository, registry: NodeRegistry, run_id: str,
                         rounds: int, min_clients: int, host: str, port: int) -> None:
-    """Corre UNA federacion completa para run_id. Compartido por one-shot y daemon."""
+    """Corre una federación completa y deja el experimento en su estado final."""
     repo.iniciar(run_id)
     exp = repo.obtener_experimento(run_id)
     log.info("Experimento '%s' -> en_curso | rondas=%d | min_clientes=%d | gRPC %s:%d",
@@ -404,16 +362,16 @@ def _correr_experimento(repo: MetricsRepository, registry: NodeRegistry, run_id:
 
 def main(rounds: int, min_clients: int, host: str, port: int,
          daemon: bool = False, poll: float = 3.0) -> None:
-    repo = MetricsRepository()  # init_db() idempotente
+    repo = MetricsRepository()  # crea las tablas si no existen
     registry = _seed_registry(repo)
 
     if not daemon:
-        # Modo one-shot (CLI / corridas directas baseline/DP): resuelve o crea y corre una vez.
+        # Modo one-shot: corre un solo experimento y termina.
         run_id, rounds = _resolver_experimento(repo, rounds)
         _correr_experimento(repo, registry, run_id, rounds, min_clients, host, port)
         return
 
-    # Modo DAEMON: espera que el panel marque solicitar_inicio=1 sobre algun experimento.
+    # Modo daemon: espera a que el panel marque solicitar_inicio en un experimento.
     log.info("Agregador en MODO DAEMON: esperando ordenes de inicio del panel (poll=%.1fs).", poll)
     while True:
         exp = repo.obtener_inicio_pendiente()
@@ -422,7 +380,7 @@ def main(rounds: int, min_clients: int, host: str, port: int,
             continue
         run_id = exp["run_id"]
         if not repo.consumir_inicio(run_id):
-            continue  # otro proceso tomo la orden (consumo atomico, sin doble disparo)
+            continue  # la orden ya la tomó otro proceso
         rounds_exp = int(exp["hiperparametros"].get("num_rounds", rounds))
         log.info("Orden de inicio recibida: run_id='%s' | rondas=%d.", run_id, rounds_exp)
         _correr_experimento(repo, registry, run_id, rounds_exp, min_clients, host, port)
@@ -430,11 +388,8 @@ def main(rounds: int, min_clients: int, host: str, port: int,
 
 
 def _guardar_modelo_final(strategy, run_id: str) -> None:
-    """
-    Guarda el modelo global final como .npz en el volumen de modelos, para que el
-    ModelEvaluator (imagen del cliente, con torch) lo levante y evalue sobre el test.
-    El agregador no tiene torch; serializa los ndarrays de Flower directo.
-    """
+    """Guarda el modelo final como .npz para el evaluador. El agregador no tiene
+    torch, así que guarda los arrays de Flower tal cual."""
     params = getattr(strategy, "latest_parameters", None)
     if params is None:
         log.warning("Sin parametros finales para guardar (¿0 rondas exitosas?).")

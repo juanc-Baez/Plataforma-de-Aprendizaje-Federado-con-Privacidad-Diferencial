@@ -1,17 +1,10 @@
 """
-Métricas multi-label para ChestX-ray14.
+Métricas multi-label, con NumPy solo para no sumar scikit-learn como dependencia.
 
-Implementación con NumPy puro (sin scikit-learn) para no agregar dependencias:
-- AUC por clase via el estadístico de Mann-Whitney U (idéntico a sklearn.roc_auc_score,
-  con manejo de empates por rangos promedio).
-- AUC macro = promedio de las AUC por clase definidas (se saltean clases sin
-  positivos o sin negativos, donde el AUC no está definido).
-- precision/recall/F1 macro a umbral 0.5 sobre la probabilidad (sigmoide).
-- conteo de positivos por patología en el conjunto evaluado (las clases
-  minoritarias son las que más sufren la pérdida de precisión bajo DP).
-
-La métrica PRINCIPAL es el AUC (robusto al desbalance); accuracy va como secundaria
-(inflada por los negativos en multi-label).
+El AUC por clase se calcula con el estadístico de Mann-Whitney (da lo mismo que
+sklearn.roc_auc_score) y el macro promedia las clases donde está definido.
+Precision, recall y F1 son macro con umbral 0,5. La métrica principal es el AUC:
+con tantos negativos, la accuracy sale alta aunque el modelo no detecte nada.
 """
 from typing import Dict, List, Sequence
 

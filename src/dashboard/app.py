@@ -1,5 +1,7 @@
 """
-Panel de operación y monitoreo — Plataforma FL con Privacidad Diferencial.
+Panel web (Streamlit) para configurar, iniciar y seguir los entrenamientos, ver la
+evaluación y administrar el padrón de nodos. No llama a Docker: deja los pedidos en
+la base y los atienden el agregador, el evaluador y el supervisor.
 """
 import json
 import sys
@@ -184,13 +186,13 @@ def vista_monitoreo() -> None:
     node_mets  = repo.obtener_metricas_nodo(run_id)
     ev         = repo.obtener_evaluacion(run_id)
     nodos_all  = repo.listar_nodos()
-    # Nodos de ESTE experimento (los elegidos en Configuración). Experimentos viejos,
-    # sin selección guardada, usan todo el padrón.
+    # Nodos elegidos en Configuración; los experimentos viejos no los guardaban y
+    # se muestra todo el padrón.
     nodos_exp  = exp["hiperparametros"].get("nodos") or [n["node_id"] for n in nodos_all]
     estado     = exp["estado"]
     presupuesto = float(exp.get("presupuesto_epsilon") or 10.0)
-    # DP según lo configurado: el σ (noise_multiplier) se guarda recién al cerrar la
-    # ronda 1. Las corridas sin dp_enabled en hiperparametros siguen usando el σ.
+    # Si tiene DP sale de la configuración, porque σ se guarda recién al cerrar la
+    # ronda 1. Las corridas viejas sin dp_enabled se miran por σ.
     es_dp      = bool(exp["hiperparametros"].get(
         "dp_enabled", exp.get("noise_multiplier") is not None))
 
@@ -220,10 +222,10 @@ def vista_monitoreo() -> None:
             st.warning("Detención solicitada.")
             st.rerun()
     else:
-        b3 = st   # auditor: sin Iniciar/Detener, el botón de exportar usa el ancho normal
+        b3 = st   # el auditor no tiene Iniciar ni Detener; exportar ocupa el ancho normal
 
     if rounds:
-        # Exportación del historial de ESTE experimento como .db autocontenido.
+        # Descarga del historial del experimento como un .db aparte.
         with tempfile.TemporaryDirectory() as tmp:
             hist_path = repo.exportar_historial(run_id, dest=Path(tmp) / f"{run_id}.db")
             b3.download_button(
@@ -484,8 +486,7 @@ def vista_monitoreo() -> None:
             )
 
     # TAB 4: Evaluación del modelo
-    # Patrón reactivo (igual que Iniciar/Detener): el panel NUNCA orquesta Docker.
-    # Marca solicitar_evaluacion; el servicio evaluador (--daemon) lo consume y evalúa.
+    # Como Iniciar y Detener: el panel deja el pedido en la base y el evaluador lo atiende.
     ESTADOS_EVALUABLES = (db.ESTADO_COMPLETADO, db.ESTADO_DETENIDO_PRIVACIDAD,
                          db.ESTADO_DETENIDO_OPERADOR)
     with tab_eval:
@@ -565,10 +566,8 @@ def vista_monitoreo() -> None:
                     # tabla comparación de condiciones
                     _tabla_comparacion(eps_actual)
 
-    # auto-refresh cada 30 segundos si está en_curso. Un fragment con run_every
-    # dispara el rerun SIN bloquear la ejecución: con un sleep al final, la corrida
-    # nunca terminaba y Streamlit no limpiaba los elementos viejos (quedaban
-    # difuminados, p.ej. el formulario de login tras ingresar).
+    # Mientras está en curso la página se refresca sola cada 30 s. Uso un fragment
+    # con run_every y no un sleep, que dejaba la página a medio dibujar.
     if estado == "en_curso":
         st.markdown("---")
         st.caption("Refrescando automáticamente cada 30 segundos...")
@@ -578,15 +577,14 @@ def vista_monitoreo() -> None:
 
 @st.fragment(run_every=30)
 def _auto_refresh() -> None:
-    # La primera ejecución ocurre dentro del render completo (no hace nada); las
-    # siguientes, cada 30 s, refrescan toda la página.
+    # La primera vez corre junto con la página y no hace nada; después recarga
+    # toda la página cada 30 s.
     if time.time() - st.session_state.get("_monitoreo_render", 0) >= 25:
         st.rerun()
 
 
 def _verificacion_nodos() -> None:
-    """Botón de verificación/recuperación de nodos. El panel no toca Docker: deja
-    una solicitud en la DB y el servicio supervisor la atiende."""
+    """Botón "Verificar nodos": deja el pedido en la base y lo atiende el supervisor."""
     c_txt, c_btn = st.columns([3, 1])
     c_txt.caption(
         "Si el entrenamiento no avanza de ronda durante varios minutos, es posible "
@@ -775,9 +773,8 @@ def vista_nodos() -> None:
                 if not node_id_in or cert is None:
                     st.error("Completá el identificador y subí el certificado.")
                 else:
-                    # Huella del CERTIFICADO (SHA-256 del DER), igual que NodeRegistry al
-                    # sembrar el padrón desde certs/: el mismo nodo tiene la misma huella
-                    # se dé de alta por donde se dé.
+                    # Misma huella que calcula NodeRegistry (SHA-256 del certificado),
+                    # así un nodo tiene la misma huella si se da de alta acá o desde certs/.
                     try:
                         c509 = x509.load_pem_x509_certificate(cert.getvalue())
                     except ValueError:

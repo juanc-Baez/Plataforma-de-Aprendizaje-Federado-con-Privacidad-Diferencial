@@ -1,18 +1,13 @@
 """
-ModelEvaluator — evaluación final del modelo federado sobre el test global.
+Evaluación del modelo final de un experimento sobre el test global.
 
-Toma el modelo global final, lo evalúa sobre el conjunto de test GLOBAL de
-ChestX-ray14 y reporta AUC macro, AUC por patología, accuracy,
-precision/recall/F1 y la pérdida; exporta los pesos a .pth + metadatos; y
-persiste el resultado en MODEL_EVALUATIONS.
+Levanta el .npz que deja el agregador, calcula AUC macro y por patología,
+precision, recall, F1 y pérdida, exporta los pesos a .pth con un .meta.json y
+guarda el resultado en model_evaluations. Usa la imagen del nodo, que ya tiene
+torch y el dataset.
 
-El agregador (imagen liviana, sin torch) guarda los parámetros del modelo
-final como .npz en el volumen de modelos. Este evaluador corre en la imagen
-del cliente (que ya tiene torch + el dataset) y levanta ese .npz para hacer
-la inferencia — evita duplicar la imagen pesada solo para evaluar.
-
-Uso (post-federación):
-    docker compose -f docker/docker-compose.yml run --rm evaluator
+Con --daemon atiende los pedidos de evaluación del panel. Sin --daemon evalúa el
+último experimento terminado y nombra el .pth con TFG_MODEL_TAG.
 """
 import json
 import logging
@@ -50,7 +45,7 @@ ARQUITECTURA = "ResNet-18 (GroupNorm, 1 canal, 14 salidas)"
 def _load_params_npz(path: Path) -> List[np.ndarray]:
     """Levanta los parámetros del modelo final en el orden de model.parameters()."""
     npz = np.load(path)
-    return [npz[k] for k in sorted(npz.files)]  # claves p00000, p00001, ... ordenadas
+    return [npz[k] for k in sorted(npz.files)]  # p00000, p00001, ...
 
 
 class ModelEvaluator:
@@ -109,7 +104,7 @@ def _resolver_run_id() -> str:
     rid = os.environ.get("TFG_RUN_ID")
     if rid:
         return rid
-    # El DP termina en 'detenido_privacidad' (presupuesto agotado), no 'completado'.
+    # Una corrida con DP termina en detenido_privacidad, no en completado.
     terminales = {db.ESTADO_COMPLETADO, db.ESTADO_DETENIDO_PRIVACIDAD}
     for e in db.list_experiments():            # ordenados por rowid DESC
         if e["estado"] in terminales:
@@ -118,8 +113,7 @@ def _resolver_run_id() -> str:
 
 
 def _resolver_run_id_daemon(repo: MetricsRepository, poll: float) -> str:
-    """Espera (bloqueante) a que el panel marque solicitar_evaluacion=1 sobre un
-    experimento terminal (mismo patron reactivo que Aggregator --daemon)."""
+    """Espera hasta que el panel pida evaluar un experimento terminado."""
     log.info("Evaluador en MODO DAEMON: esperando ordenes de evaluacion del panel (poll=%.1fs).", poll)
     while True:
         exp = repo.obtener_evaluacion_pendiente()
@@ -128,7 +122,7 @@ def _resolver_run_id_daemon(repo: MetricsRepository, poll: float) -> str:
             continue
         run_id = exp["run_id"]
         if not repo.consumir_evaluacion(run_id):
-            continue  # otro proceso tomo la orden (consumo atomico, sin doble disparo)
+            continue  # la orden ya la tomó otro proceso
         return run_id
 
 
@@ -153,15 +147,14 @@ def _imprimir_resumen(run_id: str, rep: Dict, seed: int, pth: Path, n_params: in
 
 
 def _evaluar_run(repo: MetricsRepository, run_id: str, seed: int, model_tag: str) -> None:
-    """Evalua UN experimento terminal sobre el test global y persiste el resultado.
-    Compartido por el modo one-shot (CLI directo) y el modo daemon (reactivo)."""
+    """Evalúa un experimento terminado sobre el test global y guarda el resultado."""
     npz_path = MODELS_DIR / f"{run_id}_params.npz"
     if not npz_path.exists():
         raise SystemExit(f"No se encontró el modelo final: {npz_path}")
     log.info("Evaluando run_id='%s' | pesos=%s", run_id, npz_path)
 
     device = get_device()
-    model = build_model(pretrained=False)  # se sobrescribe con los pesos entrenados
+    model = build_model(pretrained=False)  # los pesos vienen del .npz
     apply_params(model, _load_params_npz(npz_path))
 
     test_ds = ChestXrayDataset("test")
@@ -181,7 +174,7 @@ def _evaluar_run(repo: MetricsRepository, run_id: str, seed: int, model_tag: str
     n_params = evaluator.exportar_pesos(pth)
     evaluator.persistir(run_id, rep, str(pth), n_params)
 
-    # Sidecar de metadatos junto a los pesos (arquitectura, métricas, run_id de origen).
+    # Metadatos junto a los pesos: de qué corrida salen y con qué métricas.
     meta = {
         "run_id": run_id, "seed": seed, "arquitectura": ARQUITECTURA,
         "num_parametros": n_params, "weights_path": str(pth),
@@ -200,22 +193,19 @@ def _evaluar_run(repo: MetricsRepository, run_id: str, seed: int, model_tag: str
 
 def main(daemon: bool = False, poll: float = 5.0) -> None:
     seed = int(os.environ.get("TFG_SEED", "42"))
-    # Etiqueta de condicion para el nombre del artefacto (baseline_sinDP / federado_DP_eps8 / ...)
+    # Etiqueta para el nombre del archivo en modo one-shot (baseline_sinDP, federado_DP_eps8, ...)
     model_tag = os.environ.get("TFG_MODEL_TAG", "baseline_sinDP")
     set_seeds(seed)
     repo = MetricsRepository()
 
     if not daemon:
-        # Modo one-shot (CLI / corridas directas de baseline o DP).
+        # Modo one-shot: evalúa el último experimento terminado y termina.
         run_id = _resolver_run_id()
         _evaluar_run(repo, run_id, seed, model_tag)
         return
 
-    # Modo DAEMON: espera que el panel marque solicitar_evaluacion=1 sobre un
-    # experimento terminal, evalua, y sigue esperando la proxima orden.
-    # El nombre del artefacto es POR EXPERIMENTO (modelo_<run_id>_seed42.pth): una etiqueta
-    # fija haria que cada evaluacion pedida desde el panel pisara la anterior, incluidos
-    # los modelos de referencia de la tesis (modelo_baseline_sinDP_seed42.pth, etc.).
+    # En modo daemon el archivo se nombra con el run_id, para que una evaluación
+    # pedida desde el panel no pise otra ni los modelos de referencia del documento.
     while True:
         run_id = _resolver_run_id_daemon(repo, poll)
         log.info("Orden de evaluación recibida: run_id='%s'.", run_id)

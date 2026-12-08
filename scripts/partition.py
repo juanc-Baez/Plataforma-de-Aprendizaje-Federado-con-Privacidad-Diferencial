@@ -1,23 +1,16 @@
 #!/usr/bin/env python3
 """
-Particion non-IID por paciente del NIH ChestX-ray14 para el TFG.
+Reparte ChestX-ray14 en 3 nodos no IID, por paciente, y escribe data/manifest.json.
 
-Construye 3 nodos con SESGO DE ETIQUETA CONTROLADO (label-distribution skew, estandar
-en FL para testear heterogeneidad): las mismas 14 patologias en todos los nodos, con
-distintas prevalencias. La variacion es SINTETICA -- ChestX-ray14 es de una sola
-institucion (NIH Clinical Center), no hay variacion inter-hospital real en estos datos.
-Las etiquetas general/cardiotoracico/oncologico son ANALOGIAS ILUSTRATIVAS del tipo de
-variacion, no un modelo empirico de hospitales reales.
-Respeta:
-  - split oficial paciente-disjunto (test global, no se particiona)
-  - cero fuga: cada paciente va a un solo nodo
-  - cap de No Finding por nodo (balance positivo/negativo sano)
-  - multi-label: la "patologia dominante" se usa SOLO para rutear pacientes,
-    NUNCA como target de entrenamiento. El entrenamiento usa el vector de 14
-    etiquetas (multi-hot) directamente del CSV.
+Los tres nodos tienen las mismas 14 patologías con distinta prevalencia. Esa
+diferencia la armo yo: el dataset es de un solo hospital, así que los perfiles
+general, cardiotorácico y oncológico son una analogía, no hospitales reales.
 
-Imprime la prevalencia de las 14 patologias por nodo y la divergencia de
-Jensen-Shannon entre nodos como medida cuantitativa de la heterogeneidad.
+Cada paciente va a un solo nodo, el test oficial queda aparte y cada nodo tiene un
+tope de imágenes No Finding. La patología dominante solo sirve para decidir a qué
+nodo va un paciente; para entrenar se usan las 14 etiquetas del CSV.
+
+Imprime la prevalencia por nodo y la divergencia de Jensen-Shannon entre nodos.
 """
 import csv, json, random, math, os
 from collections import defaultdict, Counter
@@ -29,17 +22,16 @@ CSV_PATH      = DATA_DIR / "Data_Entry_2017.csv"
 TRAINVAL_LIST = DATA_DIR / "train_val_list_NIH.txt"
 TEST_LIST     = DATA_DIR / "test_list_NIH.txt"
 MANIFEST_OUT  = DATA_DIR / "manifest.json"
-# (TOTAL_TRAIN / NF_RATIO / P_HOME aceptan override por env: TFG_TOTAL, TFG_NF, TFG_PHOME)
+# TOTAL_TRAIN, NF_RATIO y P_HOME se pueden cambiar con TFG_TOTAL, TFG_NF y TFG_PHOME.
 
 TOTAL_TRAIN = int(os.environ.get("TFG_TOTAL", 20000))
 NODE_RATIOS = {"node_1": 0.50, "node_2": 1/6, "node_3": 1/3}  # 3:1:2
 NF_RATIO    = float(os.environ.get("TFG_NF", 0.45))
-# P_HOME=0.65: sesgo de etiqueta LEVE pero medible. Mantiene el ranking de tasas base
-# (Infiltration sigue siendo #1 en los 3 nodos) y solo ENRIQUECE la especialidad relativa
-# de cada nodo (p.ej. node_3 Nodule ~12% vs ~7% en los otros) -> realista para hospitales
-# generales con poblaciones distintas. Subir a 0.85 INVIERTE el ranking en node_3 (Nodule
-# pasa a #1) = "centro especializado", mas artificial. Trade-off: mas P_HOME = mas
-# heterogeneidad (JS mas alta) pero menos realismo. La etiqueta y el sesgo deben ser coherentes.
+# Probabilidad de que un paciente vaya al nodo de su patología dominante. Con 0,65 el
+# sesgo es leve pero se mide: Infiltration sigue primera en los tres nodos y cada uno
+# tiene más de su especialidad (node_3 tiene ~12 % de Nodule contra ~7 % en los otros).
+# Con 0,85 Nodule pasa a ser la primera en node_3, más parecido a un centro
+# especializado. Más P_HOME da más heterogeneidad pero menos realismo.
 P_HOME      = float(os.environ.get("TFG_PHOME", 0.65))
 SEED        = 42
 
@@ -47,9 +39,8 @@ PATHOLOGIES = ["Atelectasis","Cardiomegaly","Effusion","Infiltration","Mass","No
                "Pneumonia","Pneumothorax","Consolidation","Edema","Emphysema","Fibrosis",
                "Pleural_Thickening","Hernia"]
 
-# Perfil de especialidad: cada patologia tiene un nodo "hogar".
-# Disenado para REPARTIR las patologias frecuentes entre nodos (Infiltration -> node_1)
-# y dar tres perfiles clinicos coherentes y defendibles.
+# Nodo de cada patología. Reparte las patologías frecuentes entre los nodos y deja
+# tres perfiles clínicos que tienen sentido.
 HOME_NODE = {
     # node_1: enfermedad de espacio aereo / infeccion (hospital general grande)
     "Infiltration":"node_1","Consolidation":"node_1","Pneumonia":"node_1","Edema":"node_1",
@@ -100,22 +91,21 @@ random.shuffle(nf_patients); random.shuffle(path_patients)
 # --------------------- Ruteo (skew) + subsample por tamano ---------------------
 node_target = {n: int(round(TOTAL_TRAIN * r)) for n, r in NODE_RATIOS.items()}
 
-# 1) rutear TODOS los pacientes patologicos por especialidad (sin tope -> skew puro)
+# 1) Cada paciente con hallazgos va a un nodo según su patología dominante (sin tope).
 pool = {n: {"path": [], "nf": []} for n in NODES}
 for pid, imgs, dominant in path_patients:
     home = HOME_NODE[dominant]
     weights = [P_HOME if n == home else (1 - P_HOME) / (len(NODES) - 1) for n in NODES]
     pool[random.choices(NODES, weights=weights, k=1)[0]]["path"].append((pid, imgs))
 
-# 2) rutear NF-only de forma pareja (ponderada por tamano objetivo)
+# 2) Los pacientes solo No Finding se reparten según el tamaño objetivo de cada nodo.
 nf_w = [NODE_RATIOS[n] for n in NODES]
 for pid, imgs in nf_patients:
     pool[random.choices(NODES, weights=nf_w, k=1)[0]]["nf"].append((pid, imgs))
 
-# 3) subsamplear cada nodo a su tamano y NF% objetivo, conservando el skew.
-#    CLAVE: los pacientes patologicos arrastran placas normales (No Finding).
-#    Esas imagenes incidentales se cuentan contra el cupo de NF para no inflar
-#    ni el total ni el %NF.
+# 3) Se recorta cada nodo a su tamaño y a su % de No Finding. Los pacientes con
+#    hallazgos también tienen placas normales; esas cuentan dentro del cupo de No
+#    Finding, si no el total y el % se pasarían.
 assign = {n: [] for n in NODES}
 for n in NODES:
     random.shuffle(pool[n]["path"]); random.shuffle(pool[n]["nf"])

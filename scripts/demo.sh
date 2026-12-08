@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# demo.sh — Levanta y controla el sistema completo (panel + agregador + nodos +
-# evaluador + supervisor) con las imagenes ya construidas: no necesita internet.
+# Levanta y controla el sistema completo (panel, agregador, nodos, evaluador y
+# supervisor) con las imágenes ya construidas, sin internet.
 #
 # Uso: bash scripts/demo.sh [up|estado|mtls|logs|down]
 #
-# Si se modifica codigo en src/, reconstruir antes (requiere conexion):
+# Si cambia el código de src/, reconstruir antes. Las dependencias quedan en caché,
+# así que solo hace falta internet si cambian requirements.txt o los Dockerfile:
 #   docker compose -f docker/docker-compose.yml -f docker/docker-compose.daemon.yml \
 #     --profile tools build
 

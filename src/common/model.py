@@ -1,20 +1,13 @@
 """
-Unico punto de construccion del modelo ResNet-18 para el proyecto.
+Construcción del ResNet-18. Todo el proyecto crea el modelo con build_model().
 
-NUNCA instanciar ResNet fuera de build_model(). El cliente federado, el baseline
-centralizado y los tests importan esta funcion. Asi es imposible construir por
-accidente un modelo sin los tres fixes obligatorios para Opacus.
+Opacus necesita tres cambios sobre el ResNet de torchvision:
+  1. GroupNorm en lugar de BatchNorm, que mezcla muestras del lote y rompe la
+     garantía por muestra.
+  2. ReLU sin inplace, porque pisa tensores que usan los hooks de Opacus.
+  3. La suma residual como out = out + identity, por lo mismo.
 
-Los tres fixes obligatorios para Opacus:
-  1. BatchNorm -> GroupNorm (ModuleValidator.fix): BatchNorm mezcla muestras,
-     rompiendo la garantia de privacidad diferencial por-muestra.
-  2. ReLU no-inplace: Opacus engancha hooks en el backward; las ops inplace
-     pisan los tensores que esos hooks necesitan.
-  3. Suma residual no-inplace (out = out + identity, NO out += identity):
-     mismo motivo que ReLU, en el forward de cada BasicBlock.
-
-NOTA: si en el futuro se migra a ResNet-50, sus bloques Bottleneck tambien tienen
-out += identity -> hay que parchar Bottleneck.forward de la misma forma.
+Si algún día se pasa a ResNet-50, Bottleneck.forward necesita el mismo arreglo.
 """
 import torch.nn as nn
 import torchvision.models as models
@@ -32,33 +25,25 @@ def _basic_block_forward(self, x):
     out = self.bn2(out)
     if self.downsample is not None:
         identity = self.downsample(x)
-    out = out + identity  # fix 3: NO usar out += identity (inplace)
+    out = out + identity  # cambio 3: no usar out += identity
     out = self.relu(out)
     return out
 
 
 def build_model(num_classes: int = 14, pretrained: bool = True) -> nn.Module:
-    """Construye ResNet-18 adaptado para rayos X multi-label, compatible con Opacus.
+    """ResNet-18 para radiografías: entrada de 1 canal, num_classes salidas
+    multi-label y los tres cambios para Opacus.
 
-    Cambios respecto al ResNet-18 original de torchvision:
-    - conv1: 3 canales -> 1 canal (rayos X en escala de grises)
-    - fc: 1000 clases -> num_classes (default 14 patologias NIH)
-    - BatchNorm -> GroupNorm (fix 1)
-    - ReLU inplace -> False (fix 2)
-    - BasicBlock.forward sin += (fix 3)
-
-    pretrained=True: inicializa con pesos ImageNet (palanca grande de AUC y clave
-    para que el modelo-DP no colapse). Los pesos preentrenados de conv1 (3 canales)
-    se promedian a 1 canal (el gris ~ promedio RGB). Los pesos del CONV sobreviven a
-    ModuleValidator.fix (que solo cambia las capas de norma BN->GN); las GroupNorm
-    arrancan en (1,0) y se afinan en el entrenamiento. En contenedor, los pesos
-    vienen pre-cacheados en la imagen (Dockerfile.client); no hay descarga en runtime.
+    Con pretrained=True parte de los pesos de ImageNet; los de conv1 se promedian
+    sobre los 3 canales para pasar a escala de grises. ModuleValidator.fix solo
+    reemplaza las capas de normalización, así que las convoluciones conservan los
+    pesos preentrenados. En Docker los pesos ya están en la imagen del nodo.
     """
     weights = ResNet18_Weights.IMAGENET1K_V1 if pretrained else None
     model = models.resnet18(weights=weights)
 
     if pretrained:
-        # conv1 RGB->gris: promediar los pesos preentrenados sobre el eje de canales.
+        # conv1 de RGB a gris: promedio de los pesos sobre los canales.
         w_gray = model.conv1.weight.data.mean(dim=1, keepdim=True)  # [64,3,7,7] -> [64,1,7,7]
         model.conv1 = nn.Conv2d(1, 64, kernel_size=7, stride=2, padding=3, bias=False)
         model.conv1.weight.data = w_gray
@@ -67,12 +52,12 @@ def build_model(num_classes: int = 14, pretrained: bool = True) -> nn.Module:
 
     model.fc = nn.Linear(model.fc.in_features, num_classes)
 
-    model = ModuleValidator.fix(model)        # fix 1: BatchNorm -> GroupNorm
+    model = ModuleValidator.fix(model)        # cambio 1: BatchNorm -> GroupNorm
 
-    for m in model.modules():                 # fix 2: ReLU no-inplace
+    for m in model.modules():                 # cambio 2: ReLU sin inplace
         if isinstance(m, nn.ReLU):
             m.inplace = False
 
-    BasicBlock.forward = _basic_block_forward  # fix 3: suma residual no-inplace
+    BasicBlock.forward = _basic_block_forward  # cambio 3: suma residual sin inplace
 
     return model
