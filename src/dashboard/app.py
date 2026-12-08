@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import altair as alt
@@ -21,6 +22,18 @@ from src.common import db, auth  # noqa: E402
 from src.common.db import MetricsRepository  # noqa: E402
 
 OUT = Path(__file__).resolve().parents[2] / "outputs"
+
+# La base guarda las fechas en UTC; el panel las muestra en hora argentina (UTC-3,
+# sin horario de verano).
+HORA_ARG = timezone(timedelta(hours=-3))
+
+
+def _hora_local(iso: str) -> str:
+    """Hora HH:MM en hora argentina de una fecha ISO en UTC guardada en la base."""
+    try:
+        return datetime.fromisoformat(iso).astimezone(HORA_ARG).strftime("%H:%M")
+    except (TypeError, ValueError):
+        return ""
 
 st.set_page_config(
     page_title="Plataforma FL · Panel",
@@ -608,7 +621,7 @@ def _verificacion_nodos() -> None:
         st.warning("La verificación no pudo completarse: el servicio de supervisión "
                    "no está respondiendo. Intentá nuevamente en unos minutos.")
         return
-    hora = (chk.get("completado_en") or "")[11:16]
+    hora = _hora_local(chk.get("completado_en"))
     res = chk.get("resultado") or {}
     if chk["estado"] == "fallida" or res.get("error"):
         st.error("No se pudo completar la verificación de los nodos.")
@@ -630,9 +643,9 @@ def _verificacion_nodos() -> None:
         st.success(f"Se reinició {nombres}. Se volverá a sumar al entrenamiento "
                    f"en unos instantes.{motivo}")
     else:
-        st.success(f"Los {len(nodos)} nodos están activos (verificado {hora} UTC). "
-                   "Si la ronda sigue sin avanzar, puede estar procesándose: con "
-                   "privacidad diferencial cada ronda tarda varios minutos.")
+        verif = f" (verificación {hora} h)" if hora else ""
+        st.success(f"Los {len(nodos)} nodos están activos{verif}. "
+                   "Con privacidad diferencial, cada ronda puede demorar varios minutos.")
 
 
 def _tabla_comparacion(eps_final) -> None:
@@ -861,13 +874,11 @@ def vista_configurar() -> None:
                 help="σ fijo para todo el entrenamiento. Cada nodo lo calcula al iniciar, "
                      "de modo que el presupuesto ε alcance justo para todas las rondas.",
             )
-            st.caption("Mayor σ → más ruido → mejor privacidad, menor precisión.")
             if batch < 256:
                 st.warning(
-                    "Con privacidad diferencial se recomienda un tamaño de batch de 256. "
-                    f"Con un batch de {batch}, el ruido agregado en cada paso es "
-                    "proporcionalmente mayor respecto del gradiente promedio, lo que "
-                    "dificulta la convergencia del modelo."
+                    "Tamaño de batch recomendado con privacidad diferencial: 256. "
+                    f"Con {batch}, el ruido por paso es proporcionalmente mayor y el "
+                    "modelo converge con dificultad."
                 )
         else:
             eps = None
