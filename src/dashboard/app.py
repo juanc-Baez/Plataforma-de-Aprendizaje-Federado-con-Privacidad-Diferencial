@@ -864,8 +864,10 @@ def vista_configurar() -> None:
             st.caption("Mayor σ → más ruido → mejor privacidad, menor precisión.")
             if batch < 256:
                 st.warning(
-                    f"Con privacidad diferencial se recomienda un batch de 256. Con {batch}, "
-                    "el ruido pesa mucho más en cada paso y el modelo apenas aprende."
+                    "Con privacidad diferencial se recomienda un tamaño de batch de 256. "
+                    f"Con un batch de {batch}, el ruido agregado en cada paso es "
+                    "proporcionalmente mayor respecto del gradiente promedio, lo que "
+                    "dificulta la convergencia del modelo."
                 )
         else:
             eps = None
