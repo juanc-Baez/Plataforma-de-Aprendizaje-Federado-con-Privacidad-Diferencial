@@ -168,6 +168,9 @@ services:
       dockerfile: docker/Dockerfile.dashboard
     environment:
       TFG_DB_PATH: /app/outputs/tfg.db
+      # Contraseña inicial del operador (solo se usa si la base no tiene usuarios).
+      # Vacía: se genera una y se muestra en `docker compose logs dashboard`.
+      TFG_ADMIN_PASSWORD: ${TFG_ADMIN_PASSWORD:-}
     volumes:
       - ../outputs:/app/outputs            # RW: SQLite + metas + resultado cruzada
     ports:
