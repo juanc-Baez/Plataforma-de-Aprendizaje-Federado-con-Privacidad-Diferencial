@@ -1,5 +1,7 @@
 # Plataforma de Aprendizaje Federado con Privacidad Diferencial
 
+[English](README.md) · **Español**
+
 Prototipo de TFG (Ing. en Software): permite a instituciones de salud entrenar
 colaborativamente un modelo de diagnóstico sobre radiografías de tórax (NIH ChestX-ray14,
 14 patologías multi-label) **sin transferir datos de pacientes** — solo viajan parámetros del
@@ -109,7 +111,10 @@ cd ~/tfg
 docker compose -f docker/docker-compose.yml -f docker/docker-compose.daemon.yml up --build
 
 #    Luego abrir: http://localhost:8501
-#    Login inicial: usuario "operador" → contraseña "Operador123!" → fuerza cambio
+#    Login inicial: usuario "operador". La contraseña inicial se toma de
+#    TFG_ADMIN_PASSWORD; si no se define, el panel genera una y la muestra en
+#    `docker compose -f docker/docker-compose.yml logs dashboard`. Se pide
+#    cambiarla en el primer ingreso.
 #    Operador: Configurar (con o sin DP) → Iniciar (el daemon arranca los 3 nodos)
 #    → Monitoreo en vivo → Evaluación del modelo (solicita la evaluación desde el
 #    panel; para que se ejecute sola, levantar el evaluador en modo daemon):
@@ -131,6 +136,6 @@ src/client/   client.py (FederatedClient: GPU lock, DP-SGD, retry/reconexión)
 src/dashboard/ app.py (panel: login + roles + monitoreo + operación)
 docker/       Dockerfile.{server,client,dashboard} · docker-compose.yml (+ override .daemon.yml) · nginx/
 scripts/      partition.py · compute_sigma.py · train_mono_nodo.py · evaluar_cruzada.py · smoke_dp.py
-tests/        pytest — accounting DP, persistencia, auth, wiring del agregador
+tests/        pytest — accounting DP, persistencia, auth, wiring del agregador (CI en .github/workflows)
 docs/         actas (baseline, cruzada, DP) · resultado_evaluacion_cruzada.json
 ```
