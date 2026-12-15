@@ -3,7 +3,11 @@ Usuarios del panel: contraseñas con bcrypt, reglas de complejidad y bloqueo a l
 5 intentos fallidos. Hay dos roles, operador y auditor (solo lectura). Si no hay
 usuarios se crea el operador inicial, que tiene que cambiar la contraseña al entrar.
 """
+import os
 import re
+import secrets
+import string
+import sys
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -12,7 +16,10 @@ import bcrypt
 from src.common import db
 
 DEFAULT_OPERADOR = "operador"
-DEFAULT_PASSWORD = "Operador123!"   # se pide cambiarla en el primer ingreso
+# Contraseña inicial del operador: se toma de esta variable de entorno; si no está
+# definida se genera una al azar y se muestra una sola vez en el log del panel.
+# En los dos casos se pide cambiarla en el primer ingreso.
+ENV_PASSWORD_INICIAL = "TFG_ADMIN_PASSWORD"
 
 
 def hash_password(pw: str) -> str:
@@ -76,11 +83,30 @@ def cambiar_password(username: str, nueva: str) -> Tuple[bool, str]:
     return True, "Contraseña actualizada."
 
 
-def seed_operador_inicial() -> str | None:
+def generar_password(largo: int = 16) -> str:
+    """Contraseña al azar que cumple las reglas de complejidad."""
+    alfabeto = string.ascii_letters + string.digits + "!@#$%&*-_"
+    while True:
+        pw = "".join(secrets.choice(alfabeto) for _ in range(largo))
+        if validar_complejidad(pw)[0]:
+            return pw
+
+
+def seed_operador_inicial(password: Optional[str] = None) -> str | None:
     """Crea el operador inicial si no hay ningún usuario. Devuelve su nombre, o None
-    si ya había usuarios."""
-    if db.contar_usuarios() == 0:
-        db.crear_usuario(DEFAULT_OPERADOR, hash_password(DEFAULT_PASSWORD),
-                         "operador", must_change=True)
-        return DEFAULT_OPERADOR
-    return None
+    si ya había usuarios. La contraseña sale del argumento, de TFG_ADMIN_PASSWORD o,
+    si no hay ninguna, se genera y se escribe en stderr (log del contenedor)."""
+    if db.contar_usuarios() != 0:
+        return None
+    pw = password or os.environ.get(ENV_PASSWORD_INICIAL)
+    generada = not pw
+    if generada:
+        pw = generar_password()
+    ok, msg = validar_complejidad(pw)
+    if not ok:
+        raise ValueError(f"La contraseña inicial no cumple la complejidad: {msg}")
+    db.crear_usuario(DEFAULT_OPERADOR, hash_password(pw), "operador", must_change=True)
+    if generada:
+        print(f"[panel] Operador inicial '{DEFAULT_OPERADOR}' creado. Contraseña inicial: {pw} "
+              f"(se pide cambiarla en el primer ingreso)", file=sys.stderr, flush=True)
+    return DEFAULT_OPERADOR
